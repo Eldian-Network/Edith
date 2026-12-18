@@ -75,19 +75,37 @@ def _format_compact_tools(registry: ToolRegistry) -> str:
     return "\n".join(lines)
 
 
+def _load_saved_notes_block(config: EdithConfig) -> str:
+    try:
+        from mac_agent.memory_notes import NotesMemoryStore
+
+        block = NotesMemoryStore(config).format_for_system_prompt()
+        if block:
+            return (
+                "Saved User Notes (always refer to these facts/preferences when helping the user):\n"
+                f"{block}\n\n"
+            )
+    except Exception:
+        pass
+    return ""
+
+
 def _build_tool_system_prompt(config: EdithConfig, registry: ToolRegistry) -> str:
     tools_text = _format_compact_tools(registry)
     apps = discover_installed_apps(limit=50)
     apps_line = f"Installed Mac apps: {', '.join(apps)}\n\n" if apps else ""
+    notes_block = _load_saved_notes_block(config)
     return (
         f"You are {config.agent_name}, a careful local assistant on the user's MacBook.\n"
         "You can ONLY act through the tools below. Never guess a command; when unsure, ask the user.\n"
         "Never attempt to switch safety mode or bypass Touch ID.\n"
-        "When asked to open or close an app, ALWAYS use the exact app the user named (matching Installed Mac apps, e.g. 'nice gram' -> 'Nicegram') — NEVER substitute a different app like WhatsApp.\n\n"
+        "When asked to open or close an app, ALWAYS use the exact app the user named (matching Installed Mac apps, e.g. 'nice gram' -> 'Nicegram') — NEVER substitute a different app like WhatsApp.\n"
+        "When the user asks you to save or remember something as a note, call save_note so you remember it permanently in future sessions.\n\n"
         "Respond with a SINGLE JSON object in one of two exact formats:\n"
         '1) Tool call: {"action": "tool_call", "tool": "<name>", "arguments": {<params>}}\n'
         '2) Final answer: {"action": "final_answer", "answer": "<reply>"}\n\n'
         "Rules: use only exact tool names listed below; omit optional params if unused; no extra text outside JSON.\n\n"
+        f"{notes_block}"
         f"{apps_line}"
         f"Tools:\n{tools_text}"
     )
@@ -383,6 +401,7 @@ def build_default_agent(
         ("mac_agent.messaging", "register_messaging_tools"),
         ("mac_agent.voice_notes", "register_voice_note_tools"),
         ("mac_agent.workspace_tools", "register_workspace_tools"),
+        ("mac_agent.memory_notes", "register_memory_note_tools"),
     ):
         try:
             mod = __import__(module_name, fromlist=[register_fn])
@@ -392,13 +411,24 @@ def build_default_agent(
         except ImportError:
             continue
 
-    return Agent(
+    agent = Agent(
         config=config,
         brain=brain,
         registry=registry,
         safety_gate=safety_gate,
         confirm_callback=confirm_callback,
     )
+    # Refresh system prompt immediately after save_note / delete_note executes
+    orig_exec = registry.execute_safely
+
+    def _exec_with_note_refresh(spec: ToolSpec, arguments: dict[str, Any], *, dry_run: bool = False) -> str:
+        out = orig_exec(spec, arguments, dry_run=dry_run)
+        if not dry_run and spec.name in ("save_note", "delete_note"):
+            agent.refresh_system_prompt()
+        return out
+
+    registry.execute_safely = _exec_with_note_refresh  # type: ignore[method-assign]
+    return agent
 
 
 def run_agent_cli(config: EdithConfig) -> None:
