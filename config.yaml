@@ -11,7 +11,7 @@ agent:
 ollama:
   base_url: http://127.0.0.1:11434
   model: qwen2.5:7b
-  vision_model: llama3.2-vision
+  vision_model: qwen2.5vl:3b
   temperature: 0.2
 
 logging:

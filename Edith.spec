@@ -55,6 +55,7 @@ a = Analysis(
         "mac_agent.memory_notes",
         "mac_agent.input_control",
         "mac_agent.contact_matcher",
+        "mac_agent.screen_control",
         "mac_agent.menubar",
         "mac_agent.setup_wizard",
     ],

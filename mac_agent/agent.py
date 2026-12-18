@@ -435,6 +435,7 @@ def build_default_agent(
         ("mac_agent.voice_notes", "register_voice_note_tools"),
         ("mac_agent.workspace_tools", "register_workspace_tools"),
         ("mac_agent.memory_notes", "register_memory_note_tools"),
+        ("mac_agent.screen_control", "register_screen_control_tools"),
     ):
         try:
             mod = __import__(module_name, fromlist=[register_fn])
