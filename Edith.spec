@@ -51,6 +51,7 @@ a = Analysis(
         "mac_agent.messaging",
         "mac_agent.voice",
         "mac_agent.voice_notes",
+        "mac_agent.workspace_tools",
         "mac_agent.menubar",
         "mac_agent.setup_wizard",
     ],

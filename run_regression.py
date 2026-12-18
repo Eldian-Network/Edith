@@ -22,6 +22,7 @@ BUILD_ORDER_TESTS = [
     "tests/test_phase9.py",
     "tests/test_phase10.py",
     "tests/test_phase11.py",
+    "tests/test_workspace_tools.py",
 ]
 
 

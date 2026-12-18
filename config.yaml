@@ -80,6 +80,9 @@ voice:
     DMG: "D M G"
     CLI: "command line"
     JSON: "Jason"
+    Termius: "Ter-mee-us"
+    Antigravity: "Anti-gravity"
+    Nicegram: "Nice-gram"
   push_to_talk_key: "<cmd>+<shift>+e"
   voice_note_engine: auto   # auto (kokoro/piper if available, fallback macOS say -> wav)
   voice_note_dir: voice_notes
