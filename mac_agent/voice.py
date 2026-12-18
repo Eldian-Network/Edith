@@ -405,8 +405,50 @@ class VoiceAssistant:
         )
 
 
+def check_and_request_mic_permission() -> tuple[bool, str]:
+    """Check macOS Microphone TCC status and trigger native prompt if not yet decided."""
+    try:
+        import AVFoundation  # type: ignore
+
+        status = int(
+            AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
+                AVFoundation.AVMediaTypeAudio
+            )
+        )
+        if status == 3:  # Authorized
+            return True, "Authorized"
+        if status == 0:  # NotDetermined -> trigger macOS permission prompt
+            done = threading.Event()
+            box = {"granted": False}
+
+            def _cb(granted: bool) -> None:
+                box["granted"] = bool(granted)
+                done.set()
+
+            AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_(
+                AVFoundation.AVMediaTypeAudio, _cb
+            )
+            done.wait(timeout=15)
+            if box["granted"]:
+                return True, "Authorized"
+            return False, "Microphone access was denied in the macOS prompt."
+        # 1 = Restricted, 2 = Denied
+        return (
+            False,
+            "macOS Microphone permission is DENIED for this app/terminal. "
+            "Open System Settings -> Privacy & Security -> Microphone, turn ON "
+            "Antigravity IDE / Terminal / Edith, then restart the app.",
+        )
+    except ImportError:
+        return True, "AVFoundation not installed; skipping TCC check"
+
+
 def record_microphone_wav(duration_seconds: float = 5.0, sample_rate: int = 16000) -> Path:
     """Record a short mono 16kHz WAV clip from the Mac microphone using sounddevice."""
+    ok, reason = check_and_request_mic_permission()
+    if not ok:
+        raise PermissionError(reason)
+
     try:
         import numpy as np  # type: ignore
         import sounddevice as sd  # type: ignore
@@ -419,13 +461,22 @@ def record_microphone_wav(duration_seconds: float = 5.0, sample_rate: int = 1600
     audio = sd.rec(frames, samplerate=sample_rate, channels=1, dtype="int16")
     sd.wait()
 
+    arr = np.asarray(audio, dtype=np.int16)
+    peak = int(np.max(np.abs(arr))) if arr.size else 0
+    if peak < 20:
+        get_agent_logger().warning("Microphone recording was silent (peak=%d).", peak)
+        print(
+            "[Audio Warning] Recorded silence (peak=0). "
+            "Check System Settings -> Privacy & Security -> Microphone and Sound -> Input."
+        )
+
     tmp = tempfile.NamedTemporaryFile(prefix="edith_rec_", suffix=".wav", delete=False)
     tmp.close()
     with wave.open(tmp.name, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
-        wf.writeframes(np.asarray(audio, dtype=np.int16).tobytes())
+        wf.writeframes(arr.tobytes())
     return Path(tmp.name)
 
 
