@@ -410,6 +410,12 @@ def run_voice_cli(config: EdithConfig) -> None:
     agent = build_default_agent(config)
     va = VoiceAssistant(config, agent)
     print(f"=== {config.agent_name} Voice Mode (Push-to-Talk & Wake Word) ===")
+    print("Loading local speech-to-text model (first run downloads ~145 MB once, then works 100% offline)...")
+    try:
+        va.stt._ensure_model()
+        print("Speech model ready.")
+    except Exception as exc:
+        print(f"[Warning] Could not preload speech model yet: {exc}")
     print("Press ENTER to record a 5s command, type 'enroll' to save your voiceprint, or 'quit' to exit.\n")
 
     while True:
