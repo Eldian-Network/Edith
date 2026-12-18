@@ -81,31 +81,38 @@ def similarity_score(query: str, candidate: str) -> float:
     ph_full = difflib.SequenceMatcher(None, q_ph, c_ph).ratio() if (q_ph and c_ph) else 0.0
 
     # Token-level best match (handles 'Bahia' matching 'Ankur Bhai' or 'Dhruv' matching 'Dhruv Pratap Singh')
+    # Guard against short unrelated substrings (e.g. 'ra' inside 'terapist')!
     q_tokens = q_ph.split()
     c_tokens = c_ph.split()
     token_score = 0.0
     if q_tokens and c_tokens:
         per_q = []
         for qt in q_tokens:
-            best_t = max(
-                (
-                    1.0
-                    if qt == ct
-                    else (0.9 if (len(qt) >= 3 and (qt in ct or ct in qt)) else difflib.SequenceMatcher(None, qt, ct).ratio())
-                )
-                for ct in c_tokens
-            )
+            best_t = 0.0
+            for ct in c_tokens:
+                if qt == ct and len(qt) >= 2:
+                    sc = 1.0
+                else:
+                    min_len = min(len(qt), len(ct))
+                    max_len = max(len(qt), len(ct))
+                    ratio = min_len / max_len if max_len else 0.0
+                    if min_len >= 4 and ratio >= 0.65 and (qt in ct or ct in qt):
+                        sc = 0.88
+                    else:
+                        sc = difflib.SequenceMatcher(None, qt, ct).ratio()
+                if sc > best_t:
+                    best_t = sc
             per_q.append(best_t)
         token_score = sum(per_q) / len(per_q)
         # Slight bonus if query matches first token (first name)
-        if q_tokens[0] == c_tokens[0]:
+        if q_tokens[0] == c_tokens[0] and len(q_tokens[0]) >= 3:
             token_score = min(1.0, token_score + 0.05)
 
-    # Substring containment boost
+    # Substring containment boost (only when query is inside candidate, never tiny candidate inside long query)
     sub_boost = 0.0
-    if len(q_low) >= 3 and q_low in c_low:
+    if len(q_low) >= 4 and q_low in c_low:
         sub_boost = 0.88
-    elif len(q_ph) >= 3 and q_ph in c_ph:
+    elif len(q_ph) >= 4 and q_ph in c_ph:
         sub_boost = 0.85
 
     return max(lex_full, ph_full, token_score * 0.92, sub_boost)
@@ -181,7 +188,7 @@ class ContactMatcher:
         # Deduplicate preserving order
         return list(dict.fromkeys(n.strip() for n in names if n and n.strip()))
 
-    def best_match(self, spoken_name: str, *, min_score: float = 0.62) -> tuple[str, float]:
+    def best_match(self, spoken_name: str, *, min_score: float = 0.78) -> tuple[str, float]:
         """Return (best_matching_contact_name, score) or (spoken_name, 0.0) if no strong match."""
         clean = spoken_name.strip()
         if not clean:

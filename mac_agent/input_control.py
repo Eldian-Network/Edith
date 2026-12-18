@@ -128,6 +128,50 @@ def paste_file_clipboard(file_path: Path, *, sleep_fn: Callable[[float], None] =
     post_keycode(KEYCODE_V, cmd=True)
 
 
+def get_app_window_bounds(app_name: str) -> tuple[int, int, int, int] | None:
+    """Return (x, y, width, height) of the main on-screen window for app_name via Quartz."""
+    try:
+        import Quartz  # type: ignore
+
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID,
+        )
+        best: tuple[int, int, int, int] | None = None
+        best_area = 0
+        target = app_name.strip().lower()
+        for w in wins or []:
+            owner = str(w.get("kCGWindowOwnerName", "")).strip().lower()
+            if owner != target or int(w.get("kCGWindowLayer", 0)) != 0:
+                continue
+            b = w.get("kCGWindowBounds") or {}
+            width = int(b.get("Width", 0))
+            height = int(b.get("Height", 0))
+            area = width * height
+            if area > best_area and width >= 300 and height >= 200:
+                best_area = area
+                best = (int(b.get("X", 0)), int(b.get("Y", 0)), width, height)
+        return best
+    except Exception:
+        return None
+
+
+def click_point(x: int, y: int) -> None:
+    """Left-click a screen coordinate in-process via Quartz CGEvent."""
+    require_accessibility_permission()
+    import Quartz  # type: ignore
+
+    pt = Quartz.CGPoint(float(x), float(y))
+    ev_move = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, pt, Quartz.kCGMouseButtonLeft)
+    ev_down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, pt, Quartz.kCGMouseButtonLeft)
+    ev_up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, pt, Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_move)
+    time.sleep(0.04)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
+    time.sleep(0.03)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
+
+
 def activate_mac_app(app_name: str, *, timeout: float = 10.0) -> None:
     """Bring a macOS application to the foreground using `open -a` (works reliably without System Events)."""
     proc = subprocess.run(["open", "-a", app_name], capture_output=True, text=True, timeout=timeout)

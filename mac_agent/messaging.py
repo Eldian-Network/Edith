@@ -30,11 +30,14 @@ from mac_agent.config import EdithConfig
 from mac_agent.contact_matcher import ContactMatcher
 from mac_agent.input_control import (
     KEYCODE_A,
+    KEYCODE_DELETE,
     KEYCODE_DOWN,
     KEYCODE_F,
     KEYCODE_K,
     KEYCODE_RETURN,
     activate_mac_app,
+    click_point,
+    get_app_window_bounds,
     paste_file_clipboard,
     post_keycode,
     type_unicode_human,
@@ -177,20 +180,35 @@ class ScreenControlDriver:
             post_keycode(KEYCODE_F, cmd=True)
             self._sleep(0.35)
             post_keycode(KEYCODE_A, cmd=True)
+            self._sleep(0.08)
+            post_keycode(KEYCODE_DELETE)
             self._sleep(0.1)
             self.type_human(search_query)
-            self._sleep(0.65)
-            post_keycode(KEYCODE_DOWN)
-            self._sleep(0.18)
-            post_keycode(KEYCODE_RETURN)
-            self._sleep(0.4)
+            self._sleep(0.85)
+            bounds = get_app_window_bounds("WhatsApp")
+            if bounds is not None:
+                wx, wy, ww, wh = bounds
+                # Click first search result row under the Chats search bar, then click the bottom message composer
+                click_point(wx + int(ww * 0.25), wy + 158)
+                self._sleep(0.45)
+                click_point(wx + int(ww * 0.65), wy + wh - 32)
+                self._sleep(0.3)
+            else:
+                post_keycode(KEYCODE_DOWN)
+                self._sleep(0.18)
+                post_keycode(KEYCODE_RETURN)
+                self._sleep(0.45)
         else:
             post_keycode(KEYCODE_K, cmd=True)
             self._sleep(0.3)
+            post_keycode(KEYCODE_A, cmd=True)
+            self._sleep(0.08)
+            post_keycode(KEYCODE_DELETE)
+            self._sleep(0.1)
             self.type_human(search_query)
-            self._sleep(0.55)
+            self._sleep(0.65)
             post_keycode(KEYCODE_RETURN)
-            self._sleep(0.35)
+            self._sleep(0.4)
 
     def type_human(self, text: str) -> None:
         """Type text in natural chunks with randomized human-like pacing."""
@@ -317,11 +335,11 @@ class MessagingManager:
             found = self._resolve_contact(raw_c)
             if found is None:
                 matched_name, score = self.contact_matcher.best_match(raw_c)
-                found_fuzzy = self._resolve_contact(matched_name) if score >= 0.62 else None
+                found_fuzzy = self._resolve_contact(matched_name) if score >= 0.78 else None
                 if found_fuzzy is not None:
                     resolved.append(found_fuzzy)
                 elif self.draft_any_contact_enabled():
-                    best = matched_name if score >= 0.62 else raw_c.strip()
+                    best = matched_name if score >= 0.78 else raw_c.strip()
                     resolved.append((best, {plat: best}))
                 else:
                     allowed_names = ", ".join(sorted(self.allowed_contacts().keys())) or "(none configured)"

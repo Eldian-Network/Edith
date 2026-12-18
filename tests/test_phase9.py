@@ -248,20 +248,24 @@ def test_hinglish_fuzzy_contact_matcher(tmp_path: Path) -> None:
     cfg = _make_p9_config(tmp_path)
     matcher = ContactMatcher(
         cfg,
-        extra_contacts=["Ankur Bhai", "Dhruv Pratap Singh", "Therapist", "Didi", "Bhabhi Ji"],
+        extra_contacts=["Ankur Bhai", "Dhruv Pratap Singh", "Pawan Rai", "Didi", "Bhabhi Ji"],
         load_macos_contacts=False,
     )
     name1, sc1 = matcher.best_match("Bahia")
-    assert name1 == "Ankur Bhai" and sc1 >= 0.62
+    assert name1 == "Ankur Bhai" and sc1 >= 0.78
 
     name2, sc2 = matcher.best_match("deedi")
     assert name2 == "Didi" and sc2 >= 0.9
 
     name3, sc3 = matcher.best_match("babi")
-    assert name3 == "Bhabhi Ji" and sc3 >= 0.62
+    assert name3 == "Bhabhi Ji" and sc3 >= 0.78
 
     name4, sc4 = matcher.best_match("raahool")
     assert name4 == "Rahul" and sc4 >= 0.9
 
     name5, sc5 = matcher.best_match("dhruv")
     assert name5 == "Dhruv Pratap Singh" and sc5 >= 0.85
+
+    # Unrelated name NOT in Contacts must keep its original spoken name (never match 'Pawan Rai')!
+    name6, sc6 = matcher.best_match("Therapist")
+    assert name6 == "Therapist" and sc6 < 0.78
