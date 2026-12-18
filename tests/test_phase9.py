@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from mac_agent.config import load_config
+from mac_agent.contact_matcher import ContactMatcher
 from mac_agent.logging_setup import setup_logging
 from mac_agent.messaging import MessagingManager, ScreenControlDriver, register_messaging_tools
 from mac_agent.safety import SafetyGate
@@ -241,3 +242,26 @@ def test_screen_control_raises_clear_permission_error_when_accessibility_denied(
 
     with pytest.raises(PermissionError, match="Accessibility permission is not granted"):
         mgr.draft_message(platform="whatsapp", contacts=["Therapist"], message="I am online now!")
+
+
+def test_hinglish_fuzzy_contact_matcher(tmp_path: Path) -> None:
+    cfg = _make_p9_config(tmp_path)
+    matcher = ContactMatcher(
+        cfg,
+        extra_contacts=["Ankur Bhai", "Dhruv Pratap Singh", "Therapist", "Didi", "Bhabhi Ji"],
+        load_macos_contacts=False,
+    )
+    name1, sc1 = matcher.best_match("Bahia")
+    assert name1 == "Ankur Bhai" and sc1 >= 0.62
+
+    name2, sc2 = matcher.best_match("deedi")
+    assert name2 == "Didi" and sc2 >= 0.9
+
+    name3, sc3 = matcher.best_match("babi")
+    assert name3 == "Bhabhi Ji" and sc3 >= 0.62
+
+    name4, sc4 = matcher.best_match("raahool")
+    assert name4 == "Rahul" and sc4 >= 0.9
+
+    name5, sc5 = matcher.best_match("dhruv")
+    assert name5 == "Dhruv Pratap Singh" and sc5 >= 0.85

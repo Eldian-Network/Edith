@@ -23,6 +23,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from mac_agent.config import EdithConfig
+from mac_agent.input_control import (
+    KEYCODE_K,
+    KEYCODE_RETURN,
+    activate_mac_app,
+    paste_text_clipboard,
+    post_keycode,
+    type_unicode_human,
+)
 from mac_agent.logging_setup import get_agent_logger, log_audit_event
 from mac_agent.safety import SafetyGate
 from mac_agent.tools import ToolRegistry, ToolSpec
@@ -72,24 +80,35 @@ class TermiusController:
     ) -> None:
         self.config = config
         self.safety_gate = safety_gate
+        self._custom_osa = osascript_fn
         self._osa = osascript_fn or _default_osascript
         self._sleep = sleep_fn
         self._timeout = config.timeout("screen_control")
 
     def connect_host(self, host_name: str = "") -> str:
         """Open Termius and optionally quick-connect to a saved SSH host."""
-        self._osa('tell application "Termius" to activate', self._timeout)
-        self._sleep(0.35)
         clean = host_name.strip()
+        if self._custom_osa is not None:
+            self._osa('tell application "Termius" to activate', self._timeout)
+            self._sleep(0.35)
+            if not clean:
+                return "Opened Termius."
+            self._osa('tell application "System Events" to keystroke "k" using {command down}', self._timeout)
+            self._sleep(0.25)
+            self._osa(f'tell application "System Events" to keystroke "{_esc_as(clean)}"', self._timeout)
+            self._sleep(0.35)
+            self._osa('tell application "System Events" to key code 36', self._timeout)
+            return f"Opened Termius and initiated SSH connection to saved host '{clean}'."
+
+        activate_mac_app("Termius", timeout=self._timeout)
+        self._sleep(0.4)
         if not clean:
             return "Opened Termius."
-
-        # Open Termius quick-search / hosts search (Cmd+K), type host name, press Enter
-        self._osa('tell application "System Events" to keystroke "k" using {command down}', self._timeout)
+        post_keycode(KEYCODE_K, cmd=True)
         self._sleep(0.25)
-        self._osa(f'tell application "System Events" to keystroke "{_esc_as(clean)}"', self._timeout)
+        type_unicode_human(clean, sleep_fn=self._sleep)
         self._sleep(0.35)
-        self._osa('tell application "System Events" to key code 36', self._timeout)
+        post_keycode(KEYCODE_RETURN)
         return f"Opened Termius and initiated SSH connection to saved host '{clean}'."
 
     def run_command(self, command: str, host_name: str = "") -> str:
@@ -107,13 +126,21 @@ class TermiusController:
         if host_name.strip():
             self.connect_host(host_name)
             self._sleep(1.0)
-        else:
+        elif self._custom_osa is not None:
             self._osa('tell application "Termius" to activate', self._timeout)
             self._sleep(0.25)
+        else:
+            activate_mac_app("Termius", timeout=self._timeout)
+            self._sleep(0.25)
 
-        self._osa(f'tell application "System Events" to keystroke "{_esc_as(clean_cmd)}"', self._timeout)
-        self._sleep(0.15)
-        self._osa('tell application "System Events" to key code 36', self._timeout)
+        if self._custom_osa is not None:
+            self._osa(f'tell application "System Events" to keystroke "{_esc_as(clean_cmd)}"', self._timeout)
+            self._sleep(0.15)
+            self._osa('tell application "System Events" to key code 36', self._timeout)
+        else:
+            type_unicode_human(clean_cmd, sleep_fn=self._sleep)
+            self._sleep(0.15)
+            post_keycode(KEYCODE_RETURN)
         return f"Sent command to Termius terminal: {clean_cmd}"
 
 
@@ -130,6 +157,7 @@ class AntigravityCoderAssistant:
     ) -> None:
         self.config = config
         self.brain = brain
+        self._custom_osa = osascript_fn
         self._osa = osascript_fn or _default_osascript
         self._sleep = sleep_fn
         self._timeout = config.timeout("screen_control")
@@ -229,14 +257,24 @@ class AntigravityCoderAssistant:
             return f"Refined Antigravity prompt:\n\n{refined}"
 
         app_name = self._detect_antigravity_app()
-        # Copy refined prompt to clipboard using pbcopy (safe, handles newlines/quotes cleanly)
-        subprocess.run(["pbcopy"], input=refined, text=True, timeout=5, check=False)
-        self._osa(f'tell application "{_esc_as(app_name)}" to activate', self._timeout)
-        self._sleep(0.35)
-        self._osa('tell application "System Events" to keystroke "v" using {command down}', self._timeout)
+        if self._custom_osa is not None:
+            subprocess.run(["pbcopy"], input=refined, text=True, timeout=5, check=False)
+            self._osa(f'tell application "{_esc_as(app_name)}" to activate', self._timeout)
+            self._sleep(0.35)
+            self._osa('tell application "System Events" to keystroke "v" using {command down}', self._timeout)
+            if submit:
+                self._sleep(0.2)
+                self._osa('tell application "System Events" to key code 36', self._timeout)
+                return f"Refined and submitted prompt to {app_name}:\n\n{refined}"
+            return f"Pasted refined prompt into {app_name} (ready for you to review and press Enter):\n\n{refined}"
+
+        # Live macOS path: activate Antigravity + in-process Quartz Cmd+V (never hits osascript error 1002!)
+        activate_mac_app(app_name, timeout=self._timeout)
+        self._sleep(0.4)
+        paste_text_clipboard(refined, sleep_fn=self._sleep)
         if submit:
             self._sleep(0.2)
-            self._osa('tell application "System Events" to key code 36', self._timeout)
+            post_keycode(KEYCODE_RETURN)
             return f"Refined and submitted prompt to {app_name}:\n\n{refined}"
 
         return f"Pasted refined prompt into {app_name} (ready for you to review and press Enter):\n\n{refined}"
@@ -344,8 +382,13 @@ class ChromeController:
     def read_active_tab(self, max_chars: int = 3500) -> str:
         clamped = max(200, min(int(max_chars), 8000))
         meta = self._run_as(
-            'tell application "Google Chrome" to return (title of active tab of front window) & linefeed & (URL of active tab of front window)'
+            'tell application "Google Chrome"\n'
+            '  if (count of windows) = 0 then return "NO_WINDOWS"\n'
+            "  return (title of active tab of front window) & linefeed & (URL of active tab of front window)\n"
+            "end tell"
         )
+        if meta == "NO_WINDOWS":
+            return "No Google Chrome window is open right now."
         js = f"document.body ? document.body.innerText.slice(0, {clamped}) : ''"
         try:
             body = self._run_as(
@@ -398,9 +441,15 @@ class ChromeController:
             "return 'CLICKED:' + (hit.innerText||hit.value||q).trim().slice(0,80);"
             "})()"
         )
-        out = self._run_as(
-            f'tell application "Google Chrome" to execute active tab of front window javascript "{_esc_as(js)}"'
+        script = (
+            'tell application "Google Chrome"\n'
+            '  if (count of windows) = 0 then return "NO_WINDOWS"\n'
+            f'  return execute active tab of front window javascript "{_esc_as(js)}"\n'
+            "end tell"
         )
+        out = self._run_as(script)
+        if out == "NO_WINDOWS":
+            return "No Google Chrome window is open right now."
         if out == "NOT_FOUND":
             return f"Could not find a clickable button or link matching '{target}' on the active Chrome tab."
         return f"Google Chrome: {out}"
@@ -408,8 +457,14 @@ class ChromeController:
     def close_tab(self, query: str = "") -> str:
         q = query.strip()
         if not q:
-            self._run_as('tell application "Google Chrome" to close active tab of front window')
-            return "Closed active Google Chrome tab."
+            out = self._run_as(
+                'tell application "Google Chrome"\n'
+                '  if (count of windows) = 0 then return "NO_WINDOWS"\n'
+                "  close active tab of front window\n"
+                '  return "Closed active Google Chrome tab."\n'
+                "end tell"
+            )
+            return "No Google Chrome window is open right now." if out == "NO_WINDOWS" else out
         esc = _esc_as(q.lower())
         script = (
             'tell application "Google Chrome"\n'

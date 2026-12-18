@@ -712,6 +712,30 @@ def record_microphone_wav(duration_seconds: float = 5.0, sample_rate: int = 1600
     return Path(tmp.name)
 
 
+_WHISPER_HALLUCINATIONS = {
+    "thanks for watching",
+    "thank you for watching",
+    "please subscribe",
+    "subscribe",
+    "bye",
+    "goodbye",
+    "you",
+    "mbc",
+    "amara.org",
+    "subtitles by",
+}
+
+_QUIET_COMMAND_RE = re.compile(
+    r"\b(shut\s+up|be\s+quiet|keep\s+quiet|stop\s+listening|go\s+to\s+sleep|mute\s+yourself|quiet\s+down|never\s+mind)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_whisper_hallucination(text: str) -> bool:
+    norm = re.sub(r"[^a-z\s.]", "", text.strip().lower()).strip(" .")
+    return norm in _WHISPER_HALLUCINATIONS or len(norm) <= 1
+
+
 class HandsFreeVoiceLoop:
     """Continuous background wake-word voice loop for hands-free Edith.app operation.
 
@@ -749,6 +773,7 @@ class HandsFreeVoiceLoop:
         self._pause_capture = threading.Event()
         self._thread: threading.Thread | None = None
         self._awaiting_followup_until: float = 0.0
+        self._snooze_until: float = 0.0
         self._log = get_agent_logger()
 
     @staticmethod
@@ -790,17 +815,31 @@ class HandsFreeVoiceLoop:
         import time as _time
 
         now = _time.monotonic()
+        if now < self._snooze_until:
+            return None
         in_followup = now <= self._awaiting_followup_until
 
         # Pause mic capture while processing & speaking so Edith never hears herself
         self._pause_capture.set()
         self._on_status("thinking")
         try:
+            transcript = self.va.stt.transcribe_file(wav_path)
+            if not transcript or _is_whisper_hallucination(transcript):
+                return None
+
+            # Instant quiet/snooze command (never let Edith keep talking when user asks her to be quiet!)
+            if _QUIET_COMMAND_RE.search(transcript):
+                self._awaiting_followup_until = 0.0
+                mins_match = re.search(r"(\d+)\s*min", transcript, re.IGNORECASE)
+                if mins_match:
+                    mins = max(1, min(int(mins_match.group(1)), 120))
+                    self._snooze_until = _time.monotonic() + (mins * 60)
+                    self._log.info("Edith snoozed voice listening for %d minute(s).", mins)
+                else:
+                    self._log.info("Edith ended conversational listening on user quiet request.")
+                return None
+
             if not in_followup:
-                # First transcribe to check if user said ONLY the wake word
-                transcript = self.va.stt.transcribe_file(wav_path)
-                if not transcript:
-                    return None
                 if self.va.wake_detector.is_wake_word_only(transcript):
                     self._play_chime()
                     self._awaiting_followup_until = _time.monotonic() + self.conversation_window_seconds
@@ -818,45 +857,37 @@ class HandsFreeVoiceLoop:
                 if not cmd:
                     return None
                 self._play_chime()
-                # Optional speaker filter (convenience only — Touch ID still protects dangerous actions)
-                verify_enabled = bool(self.va._voice_cfg.get("speaker_verification_enabled", True))
-                score = 1.0
-                if verify_enabled and self.va.speaker_verifier.load_voiceprint() is not None:
-                    matched, score = self.va.speaker_verifier.verify_file(wav_path)
-                    if not matched:
-                        return None
-                reply = self.va.agent.handle_message(cmd)
-                self._on_status("speaking")
-                spoken = self.va._speak(reply)
-                # Keep listening conversationally for follow-ups (like Siri / ChatGPT Voice!)
-                self._awaiting_followup_until = _time.monotonic() + self.conversation_window_seconds
-                res = VoiceTurnResult(
-                    accepted=True,
-                    speaker_score=score,
-                    transcript=transcript,
-                    command=cmd,
-                    reply=reply,
-                    spoken=spoken,
-                )
-                self._on_turn(res)
-                return res
-
-            # Conversational follow-up window active: accept direct command without repeating wake phrase
-            res = self.va.process_audio_file(
-                wav_path,
-                push_to_talk=True,
-                require_wake_word_in_transcript=False,
-            )
-            if res.accepted:
-                # Extend conversational window while user keeps talking (stop if user says thanks/bye/stop)
-                low_cmd = res.command.lower()
-                if any(w in low_cmd for w in ("stop listening", "thank you", "thanks", "goodbye", "bye", "that's all")):
-                    self._awaiting_followup_until = 0.0
-                else:
-                    self._awaiting_followup_until = _time.monotonic() + self.conversation_window_seconds
-                self._on_turn(res)
             else:
+                extracted = self.va.wake_detector.extract_command_from_transcript(transcript)
+                cmd = extracted if extracted is not None else transcript
+
+            # Optional speaker filter (convenience only — Touch ID still protects dangerous actions)
+            verify_enabled = bool(self.va._voice_cfg.get("speaker_verification_enabled", True))
+            score = 1.0
+            if verify_enabled and self.va.speaker_verifier.load_voiceprint() is not None:
+                matched, score = self.va.speaker_verifier.verify_file(wav_path)
+                if not matched:
+                    return None
+
+            reply = self.va.agent.handle_message(cmd)
+            self._on_status("speaking")
+            spoken = self.va._speak(reply)
+
+            low_cmd = cmd.lower()
+            if any(w in low_cmd for w in ("thank you", "thanks", "that's all", "nothing else")):
                 self._awaiting_followup_until = 0.0
+            else:
+                self._awaiting_followup_until = _time.monotonic() + self.conversation_window_seconds
+
+            res = VoiceTurnResult(
+                accepted=True,
+                speaker_score=score,
+                transcript=transcript,
+                command=cmd,
+                reply=reply,
+                spoken=spoken,
+            )
+            self._on_turn(res)
             return res
         finally:
             _time.sleep(0.35)  # brief echo cooldown after speaking

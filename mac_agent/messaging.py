@@ -27,6 +27,18 @@ from pathlib import Path
 from typing import Any, Callable
 
 from mac_agent.config import EdithConfig
+from mac_agent.contact_matcher import ContactMatcher
+from mac_agent.input_control import (
+    KEYCODE_A,
+    KEYCODE_DOWN,
+    KEYCODE_F,
+    KEYCODE_K,
+    KEYCODE_RETURN,
+    activate_mac_app,
+    paste_file_clipboard,
+    post_keycode,
+    type_unicode_human,
+)
 from mac_agent.logging_setup import get_agent_logger, log_audit_event
 from mac_agent.safety import SafetyGate
 from mac_agent.tools import ToolRegistry, ToolSpec
@@ -59,7 +71,12 @@ class DraftResult:
 
 
 class ScreenControlDriver:
-    """macOS Accessibility screen-control driver with human-like pacing."""
+    """macOS Accessibility screen-control driver with human-like pacing.
+
+    Uses in-process Quartz CGEvent by default (so Edith.app's own Accessibility
+    permission is used directly — avoids macOS `osascript is not allowed to send
+    keystrokes (1002)` errors). Supports `osascript_fn` injection for unit tests.
+    """
 
     def __init__(
         self,
@@ -74,6 +91,7 @@ class ScreenControlDriver:
         self.delay_max_ms = max(self.delay_min_ms, int(delay_max_ms))
         self.timeout = timeout
         self._sleep = sleep_fn
+        self._custom_osascript = osascript_fn
         self._osascript = osascript_fn or self._default_osascript
 
     @staticmethod
@@ -86,11 +104,17 @@ class ScreenControlDriver:
         )
 
     def _run_osa(self, script: str) -> str:
-        """Execute AppleScript and raise a clear permission/runtime error if macOS blocks it."""
+        """Execute AppleScript (used when custom osascript_fn is injected in tests)."""
         proc = self._osascript(script, self.timeout)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip() or f"osascript exited with code {proc.returncode}"
-            if "not allowed assistive access" in err.lower() or "-25211" in err or "-1719" in err:
+            if (
+                "not allowed assistive access" in err.lower()
+                or "not allowed to send keystrokes" in err.lower()
+                or "-25211" in err
+                or "-1719" in err
+                or "(1002)" in err
+            ):
                 raise PermissionError(
                     "macOS Accessibility permission is not granted for Edith. "
                     "Open System Settings -> Privacy & Security -> Accessibility, "
@@ -116,60 +140,98 @@ class ScreenControlDriver:
         return text.replace("\\", "\\\\").replace('"', '\\"')
 
     def activate_app(self, app_name: str) -> None:
-        self._run_osa(f'tell application "{self._esc(app_name)}" to activate')
+        if self._custom_osascript is not None:
+            self._run_osa(f'tell application "{self._esc(app_name)}" to activate')
+        else:
+            activate_mac_app(app_name, timeout=self.timeout)
         self.human_pause(4.0)
 
     def open_chat(self, app_name: str, search_query: str) -> None:
         """Open chat search in WhatsApp/Telegram/Nicegram Desktop, select contact, focus message box."""
         self.activate_app(app_name)
+        if self._custom_osascript is not None:
+            if app_name == "WhatsApp":
+                self._run_osa(
+                    'tell application "System Events" to tell process "WhatsApp" to keystroke "f" using {command down}'
+                )
+                self.human_pause(3.0)
+                self._run_osa('tell application "System Events" to keystroke "a" using {command down}')
+                self.human_pause(1.0)
+                self.type_human(search_query)
+                self.human_pause(5.0)
+                self._run_osa('tell application "System Events" to key code 125')
+                self.human_pause(1.5)
+                self._run_osa('tell application "System Events" to key code 36')
+                self.human_pause(3.5)
+            else:
+                self._run_osa('tell application "System Events" to keystroke "k" using {command down}')
+                self.human_pause(2.5)
+                self.type_human(search_query)
+                self.human_pause(3.5)
+                self._run_osa('tell application "System Events" to key code 36')
+                self.human_pause(2.5)
+            return
+
+        # Live macOS path: native in-process Quartz CGEvent (never hits osascript error 1002!)
         if app_name == "WhatsApp":
-            # Native macOS WhatsApp: File -> Search (Cmd+F) focuses the chat-list search bar
-            self._run_osa(
-                'tell application "System Events" to tell process "WhatsApp" to keystroke "f" using {command down}'
-            )
-            self.human_pause(3.0)
-            # Clear any prior search text cleanly
-            self._run_osa('tell application "System Events" to keystroke "a" using {command down}')
-            self.human_pause(1.0)
+            post_keycode(KEYCODE_F, cmd=True)
+            self._sleep(0.35)
+            post_keycode(KEYCODE_A, cmd=True)
+            self._sleep(0.1)
             self.type_human(search_query)
-            self.human_pause(5.0)
-            # Select top matching chat (Down arrow + Enter)
-            self._run_osa('tell application "System Events" to key code 125')
-            self.human_pause(1.5)
-            self._run_osa('tell application "System Events" to key code 36')
-            self.human_pause(3.5)
+            self._sleep(0.65)
+            post_keycode(KEYCODE_DOWN)
+            self._sleep(0.18)
+            post_keycode(KEYCODE_RETURN)
+            self._sleep(0.4)
         else:
-            # Telegram / Nicegram Desktop: Cmd+K opens quick chat search
-            self._run_osa('tell application "System Events" to keystroke "k" using {command down}')
-            self.human_pause(2.5)
+            post_keycode(KEYCODE_K, cmd=True)
+            self._sleep(0.3)
             self.type_human(search_query)
-            self.human_pause(3.5)
-            self._run_osa('tell application "System Events" to key code 36')
-            self.human_pause(2.5)
+            self._sleep(0.55)
+            post_keycode(KEYCODE_RETURN)
+            self._sleep(0.35)
 
     def type_human(self, text: str) -> None:
-        """Type text in natural chunks with randomized human-like pacing (verifying Accessibility succeeds)."""
-        idx = 0
-        while idx < len(text):
-            chunk_len = random.randint(2, 5)
-            chunk = text[idx : idx + chunk_len]
-            idx += chunk_len
-            self._run_osa(
-                f'tell application "System Events" to keystroke "{self._esc(chunk)}"'
-            )
-            self.human_pause(1.0)
+        """Type text in natural chunks with randomized human-like pacing."""
+        if self._custom_osascript is not None:
+            idx = 0
+            while idx < len(text):
+                chunk_len = random.randint(2, 5)
+                chunk = text[idx : idx + chunk_len]
+                idx += chunk_len
+                self._run_osa(
+                    f'tell application "System Events" to keystroke "{self._esc(chunk)}"'
+                )
+                self.human_pause(1.0)
+            return
+
+        type_unicode_human(
+            text,
+            delay_min_ms=min(self.delay_min_ms, 30),
+            delay_max_ms=min(self.delay_max_ms, 80),
+            sleep_fn=self._sleep,
+        )
 
     def attach_file_via_clipboard(self, file_path: Path) -> None:
         """Copy file to macOS clipboard and paste into active chat without pressing Send."""
-        posix = self._esc(str(file_path.resolve()))
-        self._run_osa(f'set the clipboard to (POSIX file "{posix}")')
-        self.human_pause(2.0)
-        self._run_osa('tell application "System Events" to keystroke "v" using {command down}')
-        self.human_pause(3.0)
+        if self._custom_osascript is not None:
+            posix = self._esc(str(file_path.resolve()))
+            self._run_osa(f'set the clipboard to (POSIX file "{posix}")')
+            self.human_pause(2.0)
+            self._run_osa('tell application "System Events" to keystroke "v" using {command down}')
+            self.human_pause(3.0)
+            return
+
+        paste_file_clipboard(file_path, sleep_fn=self._sleep)
+        self._sleep(0.4)
 
     def press_send(self) -> None:
         self.human_pause(2.0)
-        self._run_osa('tell application "System Events" to key code 36')
+        if self._custom_osascript is not None:
+            self._run_osa('tell application "System Events" to key code 36')
+        else:
+            post_keycode(KEYCODE_RETURN)
 
 
 class MessagingManager:
@@ -190,6 +252,10 @@ class MessagingManager:
             delay_min_ms=int(msg_cfg.get("typing_delay_min_ms", 45)),
             delay_max_ms=int(msg_cfg.get("typing_delay_max_ms", 130)),
             timeout=config.timeout("screen_control"),
+        )
+        self.contact_matcher = ContactMatcher(
+            config,
+            load_macos_contacts=(driver is None),
         )
         tts_voice = config.raw.get("voice", {}).get("tts_voice", "Samantha")
         self._speak = speak_fn or (lambda txt: speak_text(txt, voice=tts_voice))
@@ -245,14 +311,18 @@ class MessagingManager:
         if not contacts:
             raise ValueError("At least one contact name is required.")
 
-        # 1. Resolve contacts (allow any contact when draft_any_contact=true; auto_send still requires trusted_contacts)
+        # 1. Resolve contacts (with Hinglish fuzzy matching against Contacts, Notes, and config.yaml)
         resolved: list[tuple[str, dict[str, Any]]] = []
         for raw_c in contacts:
             found = self._resolve_contact(raw_c)
             if found is None:
-                if self.draft_any_contact_enabled():
-                    clean_name = raw_c.strip()
-                    resolved.append((clean_name, {plat: clean_name}))
+                matched_name, score = self.contact_matcher.best_match(raw_c)
+                found_fuzzy = self._resolve_contact(matched_name) if score >= 0.62 else None
+                if found_fuzzy is not None:
+                    resolved.append(found_fuzzy)
+                elif self.draft_any_contact_enabled():
+                    best = matched_name if score >= 0.62 else raw_c.strip()
+                    resolved.append((best, {plat: best}))
                 else:
                     allowed_names = ", ".join(sorted(self.allowed_contacts().keys())) or "(none configured)"
                     raise ValueError(
