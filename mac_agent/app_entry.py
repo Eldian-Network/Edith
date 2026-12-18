@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fcntl
+import multiprocessing
 import sys
 from pathlib import Path
 
@@ -15,6 +17,22 @@ from mac_agent.setup_wizard import (
     run_first_launch_setup,
 )
 
+_INSTANCE_LOCK_FH = None
+
+
+def _acquire_single_instance_lock(data_dir: Path) -> bool:
+    """Prevent duplicate Edith.app instances from ever launching simultaneously."""
+    global _INSTANCE_LOCK_FH
+    lock_path = data_dir / ".edith_app.lock"
+    fh = lock_path.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _INSTANCE_LOCK_FH = fh
+        return True
+    except BlockingIOError:
+        fh.close()
+        return False
+
 
 def _alert_macos(title: str, message: str) -> None:
     try:
@@ -26,6 +44,9 @@ def _alert_macos(title: str, message: str) -> None:
 
 
 def main() -> int:
+    # Mandatory for frozen PyInstaller macOS apps so worker subprocesses don't re-launch Edith
+    multiprocessing.freeze_support()
+
     # Always store user files in ~/Library/Application Support/Edith when frozen
     template_cfg: Path | None = None
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
@@ -34,6 +55,8 @@ def main() -> int:
             template_cfg = candidate
 
     cfg_path = ensure_user_data_dir(template_config=template_cfg)
+    if not _acquire_single_instance_lock(cfg_path.parent):
+        return 0
     config = load_config(cfg_path)
     setup_logging(config)
 
