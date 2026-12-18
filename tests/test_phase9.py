@@ -183,3 +183,40 @@ def test_trusted_list_voice_commands_read_aloud_and_require_touch_id(tmp_path: P
     register_messaging_tools(reg, cfg, safety_gate=gate_pass, manager=mgr_pass)
     assert reg.get("trusted_list_add").risk_level == "dangerous"
     assert reg.get("trusted_list_remove").risk_level == "dangerous"
+    assert reg.get("draft_voice_note_message").risk_level == "safe"
+
+
+def test_draft_reply_and_voice_note_need_no_touch_id_when_user_taps_send(tmp_path: Path) -> None:
+    cfg = _make_p9_config(tmp_path, auto_send=False)
+    cfg.raw["messaging"]["draft_any_contact"] = True
+    driver, scripts, _ = _make_recording_driver()
+
+    touch_id_called = False
+
+    def fail_if_called(reason: str, timeout: float):
+        nonlocal touch_id_called
+        touch_id_called = True
+        return False, "failed", "Should not have been called for draft-only!"
+
+    gate = SafetyGate(cfg, authenticator=fail_if_called, display_fn=lambda _: None)
+    mgr = MessagingManager(cfg, safety_gate=gate, driver=driver, speak_fn=lambda _: True)
+
+    # 1. Plain draft reply to any contact on Nicegram needs NO Touch ID and stops before Send
+    out1 = mgr.draft_message(platform="nicegram", contacts=["Ankur Bhai"], message="Calling you back in 5 mins")
+    assert "waiting for you to tap Send" in out1
+    assert any('tell application "Nicegram" to activate' in s for s in scripts)
+    assert touch_id_called is False
+
+    # 2. Voice note draft attachment needs NO Touch ID and stops before Send
+    vn = tmp_path / "edith_vn.wav"
+    vn.write_bytes(b"RIFF")
+    scripts.clear()
+    out2 = mgr.draft_message(
+        platform="whatsapp",
+        contacts=["Ankur Bhai"],
+        attachment_path=str(vn),
+        is_voice_note_draft=True,
+    )
+    assert "waiting for you to tap Send" in out2
+    assert touch_id_called is False
+    assert scripts[-1] != 'tell application "System Events" to key code 36'

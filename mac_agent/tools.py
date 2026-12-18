@@ -178,6 +178,57 @@ class ToolRegistry:
             return f"Error: {msg}"
 
 
+def discover_installed_apps(limit: int = 80) -> list[str]:
+    """Return sorted names of installed macOS .app bundles (without '.app' suffix)."""
+    names: set[str] = set()
+    search_dirs = [
+        Path("/Applications"),
+        Path.home() / "Applications",
+        Path("/System/Applications"),
+    ]
+    for folder in search_dirs:
+        try:
+            if not folder.exists():
+                continue
+            for item in folder.iterdir():
+                if item.suffix == ".app":
+                    names.add(item.stem)
+        except OSError:
+            continue
+    return sorted(names)[:limit]
+
+
+def resolve_app_name(requested: str, installed_apps: list[str] | None = None) -> str:
+    """Resolve spoken/fuzzy app names like 'nice gram' -> 'Nicegram' or 'chrome' -> 'Google Chrome'."""
+    clean = requested.strip()
+    if not clean:
+        return clean
+    apps = installed_apps if installed_apps is not None else discover_installed_apps(limit=200)
+    if not apps:
+        return clean
+
+    def _norm(s: str) -> str:
+        return "".join(ch for ch in s.lower() if ch.isalnum())
+
+    req_low = clean.lower()
+    req_norm = _norm(clean)
+
+    # 1. Exact case-insensitive match
+    for app in apps:
+        if app.lower() == req_low:
+            return app
+    # 2. Normalized alphanumeric match (e.g. "nice gram" == "Nicegram")
+    for app in apps:
+        if _norm(app) == req_norm:
+            return app
+    # 3. Substring match (e.g. "brave" -> "Brave Browser", "chrome" -> "Google Chrome")
+    for app in apps:
+        an = _norm(app)
+        if len(req_norm) >= 4 and (req_norm in an or an in req_norm):
+            return app
+    return clean
+
+
 def _escape_applescript_string(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -209,9 +260,10 @@ def build_core_registry(
         clean = app_name.strip()
         if not clean or "\n" in clean or "\r" in clean:
             raise ValueError("Invalid application name.")
-        escaped = _escape_applescript_string(clean)
+        resolved = resolve_app_name(clean)
+        escaped = _escape_applescript_string(resolved)
         _run_applescript(f'tell application "{escaped}" to activate', timeout=15.0)
-        return f"Opened application: {clean}"
+        return f"Opened application: {resolved}"
 
     registry.register(
         ToolSpec(
@@ -232,9 +284,10 @@ def build_core_registry(
         clean = app_name.strip()
         if not clean or "\n" in clean or "\r" in clean:
             raise ValueError("Invalid application name.")
-        escaped = _escape_applescript_string(clean)
+        resolved = resolve_app_name(clean)
+        escaped = _escape_applescript_string(resolved)
         _run_applescript(f'tell application "{escaped}" to quit', timeout=15.0)
-        return f"Closed application: {clean}"
+        return f"Closed application: {resolved}"
 
     registry.register(
         ToolSpec(

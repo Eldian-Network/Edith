@@ -20,7 +20,13 @@ from typing import Any, Callable
 from mac_agent.brain import Brain, BrainError
 from mac_agent.config import EdithConfig
 from mac_agent.logging_setup import get_agent_logger, get_debug_logger, log_audit_event
-from mac_agent.tools import ToolRegistry, ToolSpec, ToolValidationError, build_core_registry
+from mac_agent.tools import (
+    ToolRegistry,
+    ToolSpec,
+    ToolValidationError,
+    build_core_registry,
+    discover_installed_apps,
+)
 
 ConfirmCallback = Callable[[str], bool]
 
@@ -71,14 +77,18 @@ def _format_compact_tools(registry: ToolRegistry) -> str:
 
 def _build_tool_system_prompt(config: EdithConfig, registry: ToolRegistry) -> str:
     tools_text = _format_compact_tools(registry)
+    apps = discover_installed_apps(limit=50)
+    apps_line = f"Installed Mac apps: {', '.join(apps)}\n\n" if apps else ""
     return (
         f"You are {config.agent_name}, a careful local assistant on the user's MacBook.\n"
         "You can ONLY act through the tools below. Never guess a command; when unsure, ask the user.\n"
-        "Never attempt to switch safety mode or bypass Touch ID.\n\n"
+        "Never attempt to switch safety mode or bypass Touch ID.\n"
+        "When asked to open or close an app, ALWAYS use the exact app the user named (matching Installed Mac apps, e.g. 'nice gram' -> 'Nicegram') — NEVER substitute a different app like WhatsApp.\n\n"
         "Respond with a SINGLE JSON object in one of two exact formats:\n"
         '1) Tool call: {"action": "tool_call", "tool": "<name>", "arguments": {<params>}}\n'
         '2) Final answer: {"action": "final_answer", "answer": "<reply>"}\n\n'
         "Rules: use only exact tool names listed below; omit optional params if unused; no extra text outside JSON.\n\n"
+        f"{apps_line}"
         f"Tools:\n{tools_text}"
     )
 

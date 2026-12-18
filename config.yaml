@@ -104,13 +104,15 @@ phone:
   pushcut_webhook_url: ""
   missed_calls_log: missed_calls.jsonl
 
-# Phase 9: WhatsApp & Telegram Screen-Control Messaging
+# Phase 9: WhatsApp, Telegram & Nicegram Screen-Control Messaging
 messaging:
+  draft_any_contact: true   # Allow drafting (stops before Send; you tap Send) to any contact without extra prompts
   allowed_contacts: {}
     # Self:
     #   phone: "+15550000000"
     #   whatsapp: "Self"
     #   telegram: "Saved Messages"
+    #   nicegram: "Saved Messages"
   auto_send: false          # OFF by default; applies ONLY to trusted_contacts & plain text
   trusted_contacts: []
   typing_delay_min_ms: 45

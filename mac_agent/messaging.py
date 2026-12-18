@@ -103,7 +103,11 @@ class ScreenControlDriver:
     def open_chat(self, app_name: str, search_query: str) -> None:
         """Open search shortcut (Cmd+K / Cmd+F) in Desktop app, type contact, press Enter."""
         self.activate_app(app_name)
-        shortcut = 'keystroke "k" using {command down}' if app_name == "Telegram" else 'keystroke "f" using {command down}'
+        shortcut = (
+            'keystroke "k" using {command down}'
+            if app_name in ("Telegram", "Nicegram")
+            else 'keystroke "f" using {command down}'
+        )
         self._osascript(f'tell application "System Events" to {shortcut}', self.timeout)
         self.human_pause(2.5)
         self.type_human(search_query)
@@ -183,6 +187,9 @@ class MessagingManager:
     def _is_trusted(self, canonical_name: str) -> bool:
         return any(t.strip().lower() == canonical_name.lower() for t in self.trusted_contacts())
 
+    def draft_any_contact_enabled(self) -> bool:
+        return bool(self._msg_cfg().get("draft_any_contact", False))
+
     def draft_message(
         self,
         *,
@@ -190,27 +197,41 @@ class MessagingManager:
         contacts: list[str],
         message: str = "",
         attachment_path: str | None = None,
+        is_voice_note_draft: bool = False,
     ) -> str:
-        """Draft (and optionally auto-send ONLY if trusted + plain text + auto_send=true)."""
+        """Draft a message or voice note and STOP so the user taps Send.
+
+        - Drafting a plain reply or Edith voice note to a contact requires NO Touch ID
+          because Edith never presses Send (the user reviews and taps Send themselves).
+        - Money, links, non-voice-note file attachments, and multiple recipients
+          still require Touch ID and never auto-send.
+        - Optional auto_send applies ONLY when messaging.auto_send=true, contact is
+          in messaging.trusted_contacts, and the message is plain text.
+        """
         plat = platform.strip().lower()
-        if plat not in ("whatsapp", "telegram"):
-            raise ValueError("Platform must be 'whatsapp' or 'telegram'.")
+        if plat not in ("whatsapp", "telegram", "nicegram"):
+            raise ValueError("Platform must be 'whatsapp', 'telegram', or 'nicegram'.")
         if not contacts:
             raise ValueError("At least one contact name is required.")
 
-        # 1. Verify every contact is on allowed_contacts in config.yaml
+        # 1. Resolve contacts (allow any contact when draft_any_contact=true; auto_send still requires trusted_contacts)
         resolved: list[tuple[str, dict[str, Any]]] = []
         for raw_c in contacts:
             found = self._resolve_contact(raw_c)
             if found is None:
-                allowed_names = ", ".join(sorted(self.allowed_contacts().keys())) or "(none configured)"
-                raise ValueError(
-                    f"Contact '{raw_c}' is not on messaging.allowed_contacts in config.yaml. "
-                    f"Edith may only message allowed contacts: {allowed_names}"
-                )
-            resolved.append(found)
+                if self.draft_any_contact_enabled():
+                    clean_name = raw_c.strip()
+                    resolved.append((clean_name, {plat: clean_name}))
+                else:
+                    allowed_names = ", ".join(sorted(self.allowed_contacts().keys())) or "(none configured)"
+                    raise ValueError(
+                        f"Contact '{raw_c}' is not on messaging.allowed_contacts in config.yaml. "
+                        f"Edith may only message allowed contacts: {allowed_names}"
+                    )
+            else:
+                resolved.append(found)
 
-        # 2. Check danger rules: multiple recipients, money, links, or file attachment
+        # 2. Check danger rules: multiple recipients, money, links, or non-voice-note file attachment
         has_multiple = len(resolved) > 1
         has_money = message_contains_money(message)
         has_link = message_contains_link(message)
@@ -229,8 +250,9 @@ class MessagingManager:
             reasons.append("money/payment content")
         if has_link:
             reasons.append("URL/link content")
-        if has_file:
-            reasons.append("file/voice-note attachment")
+        # Voice note drafts (where user taps Send) do NOT need Touch ID; arbitrary files still do
+        if has_file and not is_voice_note_draft:
+            reasons.append("file attachment")
 
         is_dangerous = bool(reasons)
         if is_dangerous:
@@ -255,8 +277,10 @@ class MessagingManager:
                 )
                 return f"Message blocked by Touch ID: {decision.reason}"
 
-        app_name = "WhatsApp" if plat == "whatsapp" else "Telegram"
+        app_map = {"whatsapp": "WhatsApp", "telegram": "Telegram", "nicegram": "Nicegram"}
+        app_name = app_map[plat]
         summaries: list[str] = []
+        last_auto_sent = False
 
         for canonical_name, info in resolved:
             handle = str(info.get(plat) or canonical_name)
@@ -269,21 +293,24 @@ class MessagingManager:
 
             # Auto-send ONLY when ALL conditions hold:
             # 1) messaging.auto_send is True in config.yaml
-            # 2) single recipient, plain text ONLY (no money, no links, no files)
+            # 2) single recipient, plain text ONLY (no money, no links, no files/voice notes)
             # 3) contact is on messaging.trusted_contacts
             can_auto_send = (
                 self.auto_send_enabled()
                 and not is_dangerous
+                and not has_file
+                and not is_voice_note_draft
                 and self._is_trusted(canonical_name)
                 and bool(message)
             )
+            last_auto_sent = can_auto_send
             if can_auto_send:
                 self.driver.press_send()
                 summaries.append(f"Sent plain-text {app_name} message to trusted contact '{canonical_name}'.")
             else:
                 attach_note = f" and attached '{file_obj.name}'" if file_obj else ""
                 summaries.append(
-                    f"Typed draft in {app_name} chat with '{canonical_name}'{attach_note} "
+                    f"Drafted in {app_name} chat with '{canonical_name}'{attach_note} "
                     "and stopped — waiting for you to tap Send."
                 )
 
@@ -291,7 +318,7 @@ class MessagingManager:
         log_audit_event(
             event_type="message_drafted",
             tool_name=f"message_{plat}",
-            tool_input={"contacts": [c[0] for c in resolved], "auto_sent": can_auto_send if len(resolved) == 1 else False},
+            tool_input={"contacts": [c[0] for c in resolved], "auto_sent": last_auto_sent if len(resolved) == 1 else False},
             risk_level="dangerous" if is_dangerous else "safe",
             approval_required=is_dangerous,
             approved=True,
@@ -384,13 +411,13 @@ def register_messaging_tools(
         ToolSpec(
             name="draft_whatsapp_message",
             description=(
-                "Draft a message or attach a voice note/file in WhatsApp Desktop via screen control "
-                "and STOP so the user taps Send. Only works for allowed_contacts in config.yaml."
+                "Draft a reply or message in WhatsApp Desktop via screen control and STOP so the user taps Send. "
+                "Requires no permission prompt for plain drafts."
             ),
             parameters={
-                "contact": {"type": "string", "description": "Allowed contact name from config.yaml."},
+                "contact": {"type": "string", "description": "Contact name to open chat with."},
                 "message": {"type": "string", "description": "Message text to type into the chat."},
-                "attachment_path": {"type": "string", "description": "Optional path to a voice note or file to attach."},
+                "attachment_path": {"type": "string", "description": "Optional path to a file to attach."},
             },
             required=["contact"],
             func=lambda contact, message="", attachment_path=None: mgr.draft_message(
@@ -407,23 +434,55 @@ def register_messaging_tools(
         ToolSpec(
             name="draft_telegram_message",
             description=(
-                "Draft a message or attach a voice note/file in Telegram Desktop via macOS Accessibility "
-                "screen control ONLY (never session strings/userbots) and STOP so the user taps Send."
+                "Draft a reply or message in Telegram or Nicegram Desktop via macOS Accessibility screen control ONLY "
+                "(never session strings/userbots) and STOP so the user taps Send. No permission prompt for plain drafts."
             ),
             parameters={
-                "contact": {"type": "string", "description": "Allowed contact name from config.yaml."},
+                "contact": {"type": "string", "description": "Contact name to open chat with."},
                 "message": {"type": "string", "description": "Message text to type into the chat."},
-                "attachment_path": {"type": "string", "description": "Optional path to a voice note or file to attach."},
+                "platform": {"type": "string", "enum": ["telegram", "nicegram"], "description": "Desktop client: 'telegram' or 'nicegram' (default 'telegram')."},
+                "attachment_path": {"type": "string", "description": "Optional path to a file to attach."},
             },
             required=["contact"],
-            func=lambda contact, message="", attachment_path=None: mgr.draft_message(
-                platform="telegram",
+            func=lambda contact, message="", platform="telegram", attachment_path=None: mgr.draft_message(
+                platform=platform,
                 contacts=[contact],
                 message=message,
                 attachment_path=attachment_path,
             ),
             risk_level="safe",
-            preview_fn=lambda a: f"Draft Telegram Desktop message to '{a.get('contact')}' (stops before Send)",
+            preview_fn=lambda a: f"Draft {a.get('platform', 'telegram').title()} message to '{a.get('contact')}' (stops before Send)",
+        )
+    )
+
+    def draft_voice_note_message(platform: str, contact: str, text: str) -> str:
+        from mac_agent.voice_notes import VoiceNoteGenerator
+
+        vn_path = VoiceNoteGenerator(config).generate(text)
+        return mgr.draft_message(
+            platform=platform,
+            contacts=[contact],
+            message="",
+            attachment_path=str(vn_path),
+            is_voice_note_draft=True,
+        )
+
+    registry.register(
+        ToolSpec(
+            name="draft_voice_note_message",
+            description=(
+                "Generate a voice note in Edith's own voice, attach it as a draft in WhatsApp, Telegram, or Nicegram, "
+                "and STOP so the user taps Send. Requires no Touch ID or permission prompt."
+            ),
+            parameters={
+                "platform": {"type": "string", "enum": ["whatsapp", "telegram", "nicegram"], "description": "App to draft the voice note in."},
+                "contact": {"type": "string", "description": "Contact name to draft the voice note for."},
+                "text": {"type": "string", "description": "Spoken message text for Edith's voice note."},
+            },
+            required=["platform", "contact", "text"],
+            func=draft_voice_note_message,
+            risk_level="safe",
+            preview_fn=lambda a: f"Draft voice note in {a.get('platform')} for '{a.get('contact')}' (stops before Send)",
         )
     )
     registry.register(

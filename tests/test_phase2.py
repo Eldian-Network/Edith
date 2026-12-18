@@ -13,7 +13,13 @@ from mac_agent.agent import Agent
 from mac_agent.brain import Brain
 from mac_agent.config import load_config
 from mac_agent.logging_setup import setup_logging
-from mac_agent.tools import ToolRegistry, ToolSpec, ToolValidationError, build_core_registry
+from mac_agent.tools import (
+    ToolRegistry,
+    ToolSpec,
+    ToolValidationError,
+    build_core_registry,
+    resolve_app_name,
+)
 
 
 def _make_config(tmp_path: Path, *, mode: str = "confirm", dry_run: bool = False, max_steps: int = 10):
@@ -260,3 +266,11 @@ def test_dry_run_prevents_file_write(tmp_path: Path) -> None:
     reply = agent.handle_message("write a file")
     assert reply == "Dry run complete."
     assert not target.exists()
+
+
+def test_fuzzy_app_name_resolution() -> None:
+    installed = ["Brave Browser", "Google Chrome", "Nicegram", "Safari", "Telegram", "WhatsApp"]
+    assert resolve_app_name("nice gram", installed) == "Nicegram"
+    assert resolve_app_name("Nicegram", installed) == "Nicegram"
+    assert resolve_app_name("chrome", installed) == "Google Chrome"
+    assert resolve_app_name("brave", installed) == "Brave Browser"
