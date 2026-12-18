@@ -70,6 +70,7 @@ else
   cp -R "${DIST_DIR}/Edith.app" "${STAGING}/Edith.app"
   ln -s /Applications "${STAGING}/Applications"
   hdiutil create -volname "Edith Installer" -srcfolder "${STAGING}" -ov -format UDZO "${DMG_PATH}"
+  rm -rf "${STAGING}"
 fi
 
 echo "=== BUILD SUCCEEDED ==="
