@@ -52,23 +52,34 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+def _format_compact_tools(registry: ToolRegistry) -> str:
+    """Render a compact, token-efficient tool list for fast local LLM inference."""
+    lines: list[str] = []
+    for spec in registry.list_tools():
+        params: list[str] = []
+        for pname, pinfo in spec.parameters.items():
+            ptype = pinfo.get("type", "string")
+            req_mark = "" if pname in spec.required else "?"
+            if "enum" in pinfo:
+                ptype = "|".join(repr(v) for v in pinfo["enum"])
+            params.append(f"{pname}{req_mark}: {ptype}")
+        sig = f"{spec.name}({', '.join(params)})"
+        desc = spec.description.split(".")[0].strip()
+        lines.append(f"- {sig} [{spec.risk_level}]: {desc}")
+    return "\n".join(lines)
+
+
 def _build_tool_system_prompt(config: EdithConfig, registry: ToolRegistry) -> str:
-    tools_json = json.dumps(registry.to_prompt_list(), indent=2)
+    tools_text = _format_compact_tools(registry)
     return (
-        f"You are {config.agent_name}, a careful assistant running locally on the user's MacBook.\n"
-        "You can ONLY act through the tools listed below. You must NEVER guess a command, "
-        "and when unsure you must ask the user.\n"
-        "You must NEVER attempt to switch safety mode or bypass Touch ID.\n\n"
-        "ALWAYS respond with a SINGLE valid JSON object in one of these exact two formats:\n"
-        '1) To call a tool:\n'
-        '   {"action": "tool_call", "tool": "<exact_tool_name>", "arguments": {<params>}}\n'
-        '2) To reply to the user with a final answer (or ask a clarifying question):\n'
-        '   {"action": "final_answer", "answer": "<plain text answer>"}\n\n'
-        "Rules:\n"
-        "- Only use tool names that appear verbatim in the Available Tools list.\n"
-        "- Do not wrap JSON in extra commentary.\n"
-        "- After receiving a tool result, summarize it clearly in a final_answer unless another tool step is needed.\n\n"
-        f"Available Tools:\n{tools_json}"
+        f"You are {config.agent_name}, a careful local assistant on the user's MacBook.\n"
+        "You can ONLY act through the tools below. Never guess a command; when unsure, ask the user.\n"
+        "Never attempt to switch safety mode or bypass Touch ID.\n\n"
+        "Respond with a SINGLE JSON object in one of two exact formats:\n"
+        '1) Tool call: {"action": "tool_call", "tool": "<name>", "arguments": {<params>}}\n'
+        '2) Final answer: {"action": "final_answer", "answer": "<reply>"}\n\n'
+        "Rules: use only exact tool names listed below; omit optional params if unused; no extra text outside JSON.\n\n"
+        f"Tools:\n{tools_text}"
     )
 
 
@@ -405,5 +416,12 @@ def run_agent_cli(config: EdithConfig) -> None:
             print(f"{config.agent_name}> Session memory cleared.\n")
             continue
 
-        reply = agent.handle_message(user_input)
-        print(f"{config.agent_name}> {reply}\n")
+        print(f"{config.agent_name} is thinking...", end="\r", flush=True)
+        try:
+            reply = agent.handle_message(user_input)
+            print(" " * 40, end="\r", flush=True)
+            print(f"{config.agent_name}> {reply}\n")
+        except KeyboardInterrupt:
+            agent.cancel()
+            print(" " * 40, end="\r", flush=True)
+            print(f"\n[{config.agent_name}] Request cancelled. Type another message or 'exit' to quit.\n")

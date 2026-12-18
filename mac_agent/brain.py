@@ -110,6 +110,7 @@ class Brain:
             "model": self.config.ollama_model,
             "messages": messages,
             "stream": False,
+            "keep_alive": "15m",
             "options": {
                 "temperature": self.config.ollama_temperature,
             },
@@ -231,8 +232,14 @@ def run_terminal_chat(brain: Brain) -> None:
             print(f"{name}> Session memory cleared.")
             continue
 
+        print(f"{name} is thinking...", end="\r", flush=True)
         try:
             reply = brain.chat(user_input)
+            print(" " * 40, end="\r", flush=True)
             print(f"{name}> {reply}\n")
+        except KeyboardInterrupt:
+            print(" " * 40, end="\r", flush=True)
+            print("\n[Cancelled]\n")
         except BrainError as exc:
+            print(" " * 40, end="\r", flush=True)
             print(f"[Error] {exc}\n")
