@@ -32,13 +32,17 @@ from mac_agent.input_control import (
     KEYCODE_A,
     KEYCODE_DELETE,
     KEYCODE_DOWN,
+    KEYCODE_ESCAPE,
     KEYCODE_F,
     KEYCODE_K,
     KEYCODE_RETURN,
     activate_mac_app,
     click_point,
     get_app_window_bounds,
+    get_focused_ax_info,
+    inspect_app_ax_elements,
     paste_file_clipboard,
+    paste_text_clipboard,
     post_keycode,
     type_unicode_human,
 )
@@ -175,29 +179,9 @@ class ScreenControlDriver:
                 self.human_pause(2.5)
             return
 
-        # Live macOS path: native in-process Quartz CGEvent (never hits osascript error 1002!)
+        # Live macOS path: native in-process Quartz CGEvent + Accessibility UI tree
         if app_name == "WhatsApp":
-            post_keycode(KEYCODE_F, cmd=True)
-            self._sleep(0.35)
-            post_keycode(KEYCODE_A, cmd=True)
-            self._sleep(0.08)
-            post_keycode(KEYCODE_DELETE)
-            self._sleep(0.1)
-            self.type_human(search_query)
-            self._sleep(0.85)
-            bounds = get_app_window_bounds("WhatsApp")
-            if bounds is not None:
-                wx, wy, ww, wh = bounds
-                # Click first search result row under the Chats search bar, then click the bottom message composer
-                click_point(wx + int(ww * 0.25), wy + 158)
-                self._sleep(0.45)
-                click_point(wx + int(ww * 0.65), wy + wh - 32)
-                self._sleep(0.3)
-            else:
-                post_keycode(KEYCODE_DOWN)
-                self._sleep(0.18)
-                post_keycode(KEYCODE_RETURN)
-                self._sleep(0.45)
+            self._open_whatsapp_chat_and_focus_composer(search_query)
         else:
             post_keycode(KEYCODE_K, cmd=True)
             self._sleep(0.3)
@@ -205,10 +189,133 @@ class ScreenControlDriver:
             self._sleep(0.08)
             post_keycode(KEYCODE_DELETE)
             self._sleep(0.1)
-            self.type_human(search_query)
+            paste_text_clipboard(search_query, sleep_fn=self._sleep)
             self._sleep(0.65)
             post_keycode(KEYCODE_RETURN)
             self._sleep(0.4)
+
+    def _open_whatsapp_chat_and_focus_composer(self, search_query: str) -> None:
+        """Select a WhatsApp chat via Accessibility UI inspection and focus 'Compose message'."""
+        q_low = search_query.strip().lower()
+        bounds = get_app_window_bounds("WhatsApp")
+        if bounds is None:
+            self._sleep(0.45)
+            bounds = get_app_window_bounds("WhatsApp")
+
+        wx, wy, ww, wh = bounds if bounds is not None else (0, 33, 1440, 860)
+        elements = inspect_app_ax_elements("WhatsApp")
+
+        def _is_chat_open(elems: list[dict[str, object]]) -> bool:
+            for el in elems:
+                desc = str(el.get("desc", "")).lower()
+                title = str(el.get("title", "")).lower()
+                role = str(el.get("role", ""))
+                if f"messages in chat with {q_low}" in desc:
+                    return True
+                if (
+                    role == "AXButton"
+                    and bool(el.get("has_rect"))
+                    and float(el.get("x", 0)) > wx + ww * 0.4
+                    and float(el.get("y", 0)) < wy + 95
+                    and (desc == q_low or title == q_low)
+                ):
+                    return True
+            return False
+
+        def _find_sidebar_row(elems: list[dict[str, object]], min_y: float) -> tuple[int, int] | None:
+            exact: tuple[int, int] | None = None
+            partial: tuple[int, int] | None = None
+            for el in elems:
+                if not bool(el.get("has_rect")):
+                    continue
+                x = float(el.get("x", 0))
+                y = float(el.get("y", 0))
+                h = float(el.get("h", 0))
+                if x >= wx + ww * 0.45 or y < min_y or h < 24 or h > 140:
+                    continue
+                desc = str(el.get("desc", "")).lower()
+                title = str(el.get("title", "")).lower()
+                if not desc and not title:
+                    continue
+                # Click squarely inside the Chats middle column (avoid left navigation rail)
+                click_x = max(int(el.get("cx", 0)), wx + int(ww * 0.28))
+                click_y = int(el.get("cy", 0))
+                if desc == q_low or title == q_low:
+                    exact = (click_x, click_y)
+                    break
+                if partial is None and (q_low in desc or q_low in title):
+                    partial = (click_x, click_y)
+            return exact or partial
+
+        def _find_search_field(elems: list[dict[str, object]]) -> dict[str, object] | None:
+            for el in elems:
+                if not bool(el.get("has_rect")):
+                    continue
+                subrole = str(el.get("subrole", ""))
+                desc = str(el.get("desc", "")).lower()
+                if subrole == "AXSearchField" or (desc == "search" and float(el.get("y", 0)) < wy + 150):
+                    return el
+            return None
+
+        def _find_compose_box(elems: list[dict[str, object]]) -> tuple[int, int] | None:
+            fallback: tuple[int, int] | None = None
+            for el in elems:
+                if not bool(el.get("has_rect")):
+                    continue
+                role = str(el.get("role", ""))
+                desc = str(el.get("desc", "")).lower()
+                if role == "AXTextArea" and ("compose" in desc or "message" in desc):
+                    return int(el.get("cx", 0)), int(el.get("cy", 0))
+                if (
+                    role == "AXTextArea"
+                    and float(el.get("x", 0)) > wx + ww * 0.4
+                    and float(el.get("y", 0)) > wy + wh - 160
+                ):
+                    fallback = (int(el.get("cx", 0)), int(el.get("cy", 0)))
+            return fallback
+
+        if not _is_chat_open(elements):
+            row = _find_sidebar_row(elements, min_y=wy + 125)
+            if row is not None:
+                click_point(row[0], row[1])
+                self._sleep(0.45)
+            else:
+                search_el = _find_search_field(elements)
+                if search_el is not None:
+                    click_point(int(search_el["cx"]), int(search_el["cy"]))
+                    search_bottom = float(search_el["y"]) + float(search_el["h"])
+                else:
+                    post_keycode(KEYCODE_F, cmd=True)
+                    search_bottom = float(wy + 125)
+                self._sleep(0.25)
+                post_keycode(KEYCODE_A, cmd=True)
+                self._sleep(0.08)
+                post_keycode(KEYCODE_DELETE)
+                self._sleep(0.1)
+                paste_text_clipboard(search_query, sleep_fn=self._sleep)
+                self._sleep(0.85)
+
+                elements = inspect_app_ax_elements("WhatsApp")
+                row = _find_sidebar_row(elements, min_y=search_bottom + 5)
+                if row is not None:
+                    click_point(row[0], row[1])
+                else:
+                    click_point(wx + int(ww * 0.28), int(search_bottom + 75))
+                self._sleep(0.45)
+
+        # Always click the 'Compose message' input box and verify focus left the Search bar
+        elements = inspect_app_ax_elements("WhatsApp")
+        compose = _find_compose_box(elements)
+        target_pt = compose if compose is not None else (wx + int(ww * 0.65), wy + wh - 32)
+        click_point(target_pt[0], target_pt[1])
+        self._sleep(0.3)
+
+        focused = get_focused_ax_info("WhatsApp")
+        if focused.get("subrole") == "AXSearchField" or focused.get("desc", "").lower() == "search":
+            post_keycode(KEYCODE_ESCAPE)
+            self._sleep(0.2)
+            click_point(target_pt[0], target_pt[1])
+            self._sleep(0.3)
 
     def type_human(self, text: str) -> None:
         """Type text in natural chunks with randomized human-like pacing."""
