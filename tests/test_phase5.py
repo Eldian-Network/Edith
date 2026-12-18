@@ -18,6 +18,7 @@ from mac_agent.logging_setup import setup_logging
 from mac_agent.safety import SafetyGate
 from mac_agent.tools import build_core_registry
 from mac_agent.voice import (
+    HandsFreeVoiceLoop,
     LocalSTT,
     SpeakerVerifier,
     VoiceAssistant,
@@ -222,3 +223,45 @@ def test_refined_pronunciation_cleanup_and_fuzzy_wake_word(tmp_path: Path) -> No
     detector = WakeWordDetector(cfg)
     assert detector.extract_command_from_transcript("Hey Edit, open Safari") == "open Safari"
     assert detector.extract_command_from_transcript("Hey Adith check battery") == "check battery"
+    assert detector.is_wake_word_only("Hey Edith") is True
+
+
+def test_hands_free_voice_loop_two_step_and_touch_id_for_unsafe(tmp_path: Path) -> None:
+    cfg = _make_voice_config(tmp_path)
+    touch_id_prompts: list[str] = []
+
+    def fail_tid(reason: str, timeout: float):
+        touch_id_prompts.append(reason)
+        return False, "failed", "Fingerprint required"
+
+    gate = SafetyGate(cfg, authenticator=fail_tid, display_fn=lambda _: None)
+    reg = build_core_registry(cfg, backup_hook=gate.backup_file)
+    victim = tmp_path / "keep.txt"
+    victim.write_text("safe", encoding="utf-8")
+
+    brain = MagicMock(spec=Brain)
+    brain.chat.side_effect = [
+        json.dumps({"action": "tool_call", "tool": "delete_file", "arguments": {"path": str(victim)}}),
+        json.dumps({"action": "final_answer", "answer": "Blocked without your fingerprint."}),
+    ]
+    agent = Agent(cfg, brain, reg, safety_gate=gate)
+
+    spoken: list[str] = []
+    fake_whisper = _FakeWhisper("Hey Edith")
+    stt = LocalSTT(cfg, model_instance=fake_whisper)
+    va = VoiceAssistant(cfg, agent, stt=stt, speak_fn=lambda t: (spoken.append(t) or True))
+    loop = HandsFreeVoiceLoop(va)
+
+    dummy_wav = tmp_path / "utt.wav"
+    dummy_wav.write_bytes(b"RIFF")
+
+    # Step 1: Saying just "Hey Edith" responds "Yes? I am listening."
+    r1 = loop.handle_recorded_wav(dummy_wav)
+    assert r1 is not None and "listening" in r1.reply.lower()
+
+    # Step 2: Follow-up command runs immediately without repeating wake word, STILL requires Touch ID for unsafe action
+    fake_whisper.text = "delete keep.txt"
+    r2 = loop.handle_recorded_wav(dummy_wav)
+    assert r2 is not None and r2.accepted is True
+    assert len(touch_id_prompts) == 1
+    assert victim.exists()

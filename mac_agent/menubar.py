@@ -172,29 +172,54 @@ def run_menubar_app(config: EdithConfig) -> None:
         raise RuntimeError("rumps is not installed. Run `pip install rumps`.") from exc
 
     from mac_agent.agent import build_default_agent
-    from mac_agent.voice import VoiceAssistant, record_microphone_wav
+    from mac_agent.voice import HandsFreeVoiceLoop, VoiceAssistant, VoiceTurnResult, record_microphone_wav
+    import queue
+
+    ui_queue: queue.Queue[tuple[str, str]] = queue.Queue()
 
     def _gui_confirm(prompt_text: str) -> bool:
-        resp = rumps.alert(
-            title="Edith — Confirm Action",
-            message=prompt_text,
-            ok="Allow",
-            cancel="Deny",
+        # In normal mode, safe tools never call this; dangerous tools go straight to Touch ID.
+        # In confirm mode from background thread, avoid calling AppKit modal off main thread.
+        if threading.current_thread() is threading.main_thread():
+            resp = rumps.alert(
+                title="Edith — Confirm Action",
+                message=prompt_text,
+                ok="Allow",
+                cancel="Deny",
+            )
+            return resp == 1
+        # Off main thread in confirm mode: use osascript native dialog (thread-safe!)
+        esc = prompt_text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+        proc = subprocess.run(
+            [
+                "osascript",
+                "-e",
+                f'display dialog "{esc}" with title "Edith — Confirm Action" buttons {{"Deny", "Allow"}} default button "Allow"',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
-        return resp == 1
+        return proc.returncode == 0 and "Allow" in proc.stdout
 
     agent = build_default_agent(config, confirm_callback=_gui_confirm)
     va = VoiceAssistant(config, agent)
+    hands_free = HandsFreeVoiceLoop(
+        va,
+        on_status=lambda st: ui_queue.put(("status", st)),
+        on_turn=lambda res: ui_queue.put(("turn", f"{res.command} -> {res.reply[:120]}")),
+    )
     controller = MenuBarController(config, agent=agent, voice_assistant=va)
+    controller.kill_switch.register_callback(hands_free.stop)
     controller.kill_switch.start_global_hotkey()
 
     class EdithMenuBarApp(rumps.App):
         def __init__(self) -> None:
             super().__init__("Edith", quit_button="Quit Edith")
-            self.status_item = rumps.MenuItem("Status: Running")
-            controller.start_agent()
+            self.status_item = rumps.MenuItem("Status: Starting hands-free voice...")
+            self.last_cmd_item = rumps.MenuItem("Last: (say 'Hey Edith' + command)")
             self.ask_item = rumps.MenuItem("Ask Edith (Type Command)...", callback=self.on_ask_edith)
-            self.talk_item = rumps.MenuItem("Talk to Edith (5s Voice)", callback=self.on_talk_edith)
+            self.talk_item = rumps.MenuItem("Talk to Edith (Push-to-Talk 5s)", callback=self.on_talk_edith)
             self.perms_item = rumps.MenuItem("Request Mac Permissions...", callback=self.on_request_permissions)
             self.start_stop_item = rumps.MenuItem("Stop Edith", callback=self.on_start_stop)
             self.mute_item = rumps.MenuItem("Mute Microphone", callback=self.on_mute)
@@ -206,6 +231,7 @@ def run_menubar_app(config: EdithConfig) -> None:
 
             self.menu = [
                 self.status_item,
+                self.last_cmd_item,
                 None,
                 self.ask_item,
                 self.talk_item,
@@ -221,9 +247,45 @@ def run_menubar_app(config: EdithConfig) -> None:
                 None,
                 self.kill_item,
             ]
+            # Auto-start Edith & hands-free wake-word listener immediately on app launch
+            controller.start_agent()
+            hands_free.start()
+
+            # Main-thread UI status sync timer (thread-safe AppKit updates)
+            self._ui_timer = rumps.Timer(self._drain_ui_queue, 0.3)
+            self._ui_timer.start()
+
             # Periodic daily summary timer (every 6 hours)
             self._summary_timer = rumps.Timer(self._on_timer_summary, 6 * 3600)
             self._summary_timer.start()
+
+        def _drain_ui_queue(self, _timer: Any) -> None:
+            while True:
+                try:
+                    kind, val = ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "status":
+                    if val == "listening":
+                        self.title = "Edith 🔇" if controller.mic_muted else "Edith 🎙"
+                        self.status_item.title = "Status: Listening ('Hey Edith')"
+                    elif val == "loading":
+                        self.title = "Edith …"
+                        self.status_item.title = "Status: Loading local Whisper model..."
+                    elif val == "thinking":
+                        self.title = "Edith 💭"
+                        self.status_item.title = "Status: Thinking..."
+                    elif val == "speaking":
+                        self.title = "Edith 🔊"
+                        self.status_item.title = "Status: Speaking..."
+                    elif val == "mic_denied":
+                        self.title = "Edith ⚠️"
+                        self.status_item.title = "Status: Mic permission needed"
+                    elif val == "stopped":
+                        self.title = "Edith ⏸"
+                        self.status_item.title = "Status: Stopped"
+                elif kind == "turn":
+                    self.last_cmd_item.title = f"Last: {val[:70]}"
 
         def on_ask_edith(self, _sender: Any) -> None:
             win = rumps.Window(
@@ -284,16 +346,21 @@ def run_menubar_app(config: EdithConfig) -> None:
         def on_start_stop(self, _sender: Any) -> None:
             if controller.running:
                 controller.stop_agent()
+                hands_free.stop()
+                self.title = "Edith ⏸"
                 self.status_item.title = "Status: Stopped"
                 self.start_stop_item.title = "Start Edith"
             else:
                 controller.start_agent()
-                self.status_item.title = "Status: Running"
+                hands_free.start()
+                self.status_item.title = "Status: Listening ('Hey Edith')"
                 self.start_stop_item.title = "Stop Edith"
 
         def on_mute(self, _sender: Any) -> None:
             muted = controller.toggle_mute()
             self.mute_item.title = "Unmute Microphone" if muted else "Mute Microphone"
+            if controller.running:
+                self.title = "Edith 🔇" if muted else "Edith 🎙"
 
         def on_toggle_mode(self, _sender: Any) -> None:
             new_mode = controller.toggle_mode()

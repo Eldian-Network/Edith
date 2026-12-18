@@ -354,6 +354,18 @@ class WakeWordDetector:
             return match.group(1).strip()
         return None
 
+    def is_wake_word_only(self, transcript: str) -> bool:
+        """Return True if the user only said the wake phrase ('Hey Edith' / 'Edith') with no command yet."""
+        text = re.sub(r"[^a-zA-Z\s]", "", transcript).strip().lower()
+        return text in {
+            self.wake_phrase.lower(),
+            self.config.agent_name.lower(),
+            "hey edit",
+            "hey edie",
+            "hey adith",
+            "edit",
+        }
+
 
 class SpeakerVerifier:
     """Resemblyzer-based speaker verification (convenience filter ONLY — NEVER security auth)."""
@@ -666,6 +678,243 @@ def record_microphone_wav(duration_seconds: float = 5.0, sample_rate: int = 1600
         wf.setframerate(sample_rate)
         wf.writeframes(arr.tobytes())
     return Path(tmp.name)
+
+
+class HandsFreeVoiceLoop:
+    """Continuous background wake-word voice loop for hands-free Edith.app operation.
+
+    - Continuously listens to the Mac microphone with lightweight energy VAD.
+    - When speech ends, transcribes locally with faster-whisper and checks for
+      'Hey Edith' / 'Edith' (or immediate follow-up after saying 'Hey Edith').
+    - Pauses mic capture while Edith speaks so she never triggers herself.
+    - Safe tools execute immediately in normal mode; dangerous actions ALWAYS
+      pop the macOS Touch ID fingerprint gate.
+    """
+
+    def __init__(
+        self,
+        voice_assistant: VoiceAssistant,
+        *,
+        sample_rate: int = 16000,
+        chunk_ms: int = 100,
+        silence_seconds: float = 0.9,
+        max_utterance_seconds: float = 10.0,
+        speech_rms_threshold: float = 380.0,
+        on_status: Callable[[str], None] | None = None,
+        on_turn: Callable[[VoiceTurnResult], None] | None = None,
+    ) -> None:
+        self.va = voice_assistant
+        self.sample_rate = sample_rate
+        self.chunk_frames = int(sample_rate * chunk_ms / 1000)
+        self.silence_chunks = max(2, int(silence_seconds * 1000 / chunk_ms))
+        self.max_chunks = max(10, int(max_utterance_seconds * 1000 / chunk_ms))
+        self.speech_rms_threshold = speech_rms_threshold
+        self._on_status = on_status or (lambda _: None)
+        self._on_turn = on_turn or (lambda _: None)
+        self._stop_event = threading.Event()
+        self._pause_capture = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._awaiting_followup_until: float = 0.0
+        self._log = get_agent_logger()
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
+
+    def start(self) -> bool:
+        """Start continuous hands-free listening in a background daemon thread."""
+        if self.is_running:
+            return True
+        ok, reason = check_and_request_mic_permission()
+        if not ok:
+            self._log.warning("Hands-free voice loop not started: %s", reason)
+            self._on_status("mic_denied")
+            return False
+        self._stop_event.clear()
+        self._pause_capture.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="edith-handsfree", daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._on_status("stopped")
+
+    def handle_recorded_wav(self, wav_path: Path) -> VoiceTurnResult | None:
+        """Process a captured utterance, supporting both 'Hey Edith <cmd>' and two-step 'Hey Edith'."""
+        import time as _time
+
+        now = _time.monotonic()
+        in_followup = now <= self._awaiting_followup_until
+
+        # Pause mic capture while processing & speaking so Edith never hears herself
+        self._pause_capture.set()
+        self._on_status("thinking")
+        try:
+            if not in_followup:
+                # First transcribe to check if user said ONLY the wake word
+                transcript = self.va.stt.transcribe_file(wav_path)
+                if not transcript:
+                    return None
+                if self.va.wake_detector.is_wake_word_only(transcript):
+                    self._awaiting_followup_until = _time.monotonic() + 10.0
+                    self._on_status("speaking")
+                    self.va._speak("Yes? I am listening.")
+                    return VoiceTurnResult(
+                        accepted=True,
+                        speaker_score=1.0,
+                        transcript=transcript,
+                        command="",
+                        reply="Yes? I am listening.",
+                        spoken=True,
+                    )
+                cmd = self.va.wake_detector.extract_command_from_transcript(transcript)
+                if not cmd:
+                    return None
+                # Optional speaker filter (convenience only — Touch ID still protects dangerous actions)
+                verify_enabled = bool(self.va._voice_cfg.get("speaker_verification_enabled", True))
+                score = 1.0
+                if verify_enabled and self.va.speaker_verifier.load_voiceprint() is not None:
+                    matched, score = self.va.speaker_verifier.verify_file(wav_path)
+                    if not matched:
+                        return None
+                reply = self.va.agent.handle_message(cmd)
+                self._on_status("speaking")
+                spoken = self.va._speak(reply)
+                res = VoiceTurnResult(
+                    accepted=True,
+                    speaker_score=score,
+                    transcript=transcript,
+                    command=cmd,
+                    reply=reply,
+                    spoken=spoken,
+                )
+                self._on_turn(res)
+                return res
+
+            # Follow-up window active: accept direct command without repeating wake phrase
+            self._awaiting_followup_until = 0.0
+            res = self.va.process_audio_file(
+                wav_path,
+                push_to_talk=True,
+                require_wake_word_in_transcript=False,
+            )
+            if res.accepted:
+                self._on_turn(res)
+            return res
+        finally:
+            _time.sleep(0.35)  # brief echo cooldown after speaking
+            self._pause_capture.clear()
+            if not self._stop_event.is_set():
+                self._on_status("listening")
+
+    def _run_loop(self) -> None:
+        import collections
+        import queue
+        import time as _time
+
+        try:
+            import numpy as np  # type: ignore
+            import sounddevice as sd  # type: ignore
+        except ImportError as exc:
+            self._log.error("Hands-free voice requires sounddevice and numpy: %s", exc)
+            self._on_status("error")
+            return
+
+        # Preload Whisper STT model once so wake responses are instant
+        self._on_status("loading")
+        try:
+            self.va.stt._ensure_model()
+        except Exception as exc:
+            self._log.error("Failed to load local Whisper model: %s", exc)
+            self._on_status("error")
+            return
+
+        audio_q: queue.Queue[Any] = queue.Queue(maxsize=150)
+
+        def _audio_cb(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
+            if self._stop_event.is_set() or self._pause_capture.is_set() or self.va.muted:
+                return
+            try:
+                audio_q.put_nowait(indata.copy())
+            except queue.Full:
+                pass
+
+        self._on_status("listening")
+        self._log.info("Hands-free voice listener active. Say '%s' followed by a command.", self.va.config.wake_phrase)
+
+        pre_roll: collections.deque[Any] = collections.deque(maxlen=4)
+        recording: list[Any] = []
+        in_speech = False
+        silent_count = 0
+
+        try:
+            with sd.InputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=self.chunk_frames,
+                callback=_audio_cb,
+            ):
+                while not self._stop_event.is_set():
+                    try:
+                        chunk = audio_q.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+
+                    if self.va.muted or self._pause_capture.is_set():
+                        in_speech = False
+                        recording.clear()
+                        continue
+
+                    arr = np.asarray(chunk, dtype=np.float32)
+                    rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+
+                    if not in_speech:
+                        pre_roll.append(chunk)
+                        if rms >= self.speech_rms_threshold:
+                            in_speech = True
+                            silent_count = 0
+                            recording = list(pre_roll)
+                    else:
+                        recording.append(chunk)
+                        if rms < self.speech_rms_threshold * 0.7:
+                            silent_count += 1
+                        else:
+                            silent_count = 0
+
+                        if silent_count >= self.silence_chunks or len(recording) >= self.max_chunks:
+                            utterance = np.concatenate(recording, axis=0)
+                            in_speech = False
+                            silent_count = 0
+                            recording = []
+                            pre_roll.clear()
+
+                            # Drain stale queue items while we process
+                            while not audio_q.empty():
+                                try:
+                                    audio_q.get_nowait()
+                                except queue.Empty:
+                                    break
+
+                            tmp = tempfile.NamedTemporaryFile(prefix="edith_hf_", suffix=".wav", delete=False)
+                            tmp.close()
+                            wav_path = Path(tmp.name)
+                            try:
+                                with wave.open(str(wav_path), "wb") as wf:
+                                    wf.setnchannels(1)
+                                    wf.setsampwidth(2)
+                                    wf.setframerate(self.sample_rate)
+                                    wf.writeframes(np.asarray(utterance, dtype=np.int16).tobytes())
+                                self.handle_recorded_wav(wav_path)
+                            except Exception as exc:
+                                self._log.error("Hands-free voice turn error: %s", exc)
+                            finally:
+                                wav_path.unlink(missing_ok=True)
+                                _time.sleep(0.05)
+        except Exception as exc:
+            self._log.error("Hands-free audio stream error: %s", exc)
+            self._on_status("error")
 
 
 def run_voice_cli(config: EdithConfig) -> None:
