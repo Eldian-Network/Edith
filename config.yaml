@@ -1,0 +1,97 @@
+# Edith: Local Mac AI Agent Configuration
+# Safety note: Mode can ONLY be changed here, never by asking the model.
+
+agent:
+  name: Edith
+  wake_phrase: Hey Edith
+  mode: confirm          # "confirm" (every tool asks yes) or "normal" (safe tools auto-run; dangerous ALWAYS need Touch ID)
+  dry_run: false
+  max_steps: 10
+
+ollama:
+  base_url: http://127.0.0.1:11434
+  model: qwen2.5:7b
+  vision_model: llama3.2-vision
+  temperature: 0.2
+
+logging:
+  dir: "."               # Relative to data dir; stores agent.log, debug.log, audit.log
+  max_bytes: 5242880     # 5 MB per rotated log file
+  backup_count: 5
+
+timeouts:
+  model_seconds: 60
+  shell_seconds: 30
+  ssh_seconds: 20
+  stt_seconds: 15
+  screen_control_seconds: 15
+
+safety:
+  trash_backup_dir: trash_backup
+  pid_dir: .edith_pids
+  require_touch_id: true
+
+# Phase 3: Telegram Pyrogram bots (populate with your local bots)
+bots: {}
+  # example_bot:
+  #   folder: /Users/you/bots/example_bot
+  #   entry_script: bot.py
+  #   python_bin: /Users/you/bots/example_bot/.venv/bin/python
+  #   process_name: example_bot
+  #   log_file: /Users/you/bots/example_bot/bot.log
+
+# Phase 3: SSH server management (key-based auth only)
+server:
+  host: ""
+  port: 22
+  user: ""
+  key_path: ~/.ssh/id_ed25519
+  allowed_services: []
+  deploy_commands: {}
+
+# Phase 5 & 10: Local Voice pipeline
+voice:
+  stt_model: base
+  stt_device: cpu
+  stt_compute_type: int8
+  wake_word_model: hey_jarvis
+  wake_word_threshold: 0.5
+  speaker_verification_enabled: true
+  speaker_threshold: 0.72
+  voiceprint_path: voiceprint.npy
+  tts_voice: Samantha
+  push_to_talk_key: "<cmd>+<shift>+e"
+  voice_note_engine: auto   # auto (kokoro/piper if available, fallback macOS say -> m4a/wav)
+  voice_note_dir: voice_notes
+  voice_changer:
+    preset: normal          # normal, deep, heavy
+    output_device: BlackHole 2ch
+    sample_rate: 44100
+
+# Phase 7 & 8: iPhone Control & Missed Calls
+phone:
+  ntfy_topic: ""
+  ntfy_server: https://ntfy.sh
+  busy_mode: false
+  busy_reply_message: "I am busy right now and will call you back soon."
+  allowed_contacts: {}
+    # Self: "+15550000000"
+  allowed_shortcuts: []
+    # - "Play Workout Playlist"
+    # - "Set Morning Alarm"
+  dangerous_shortcuts: []
+    # Shortcuts in this list require Touch ID even when allowed
+  pushcut_webhook_url: ""
+  missed_calls_log: missed_calls.jsonl
+
+# Phase 9: WhatsApp & Telegram Screen-Control Messaging
+messaging:
+  allowed_contacts: {}
+    # Self:
+    #   phone: "+15550000000"
+    #   whatsapp: "Self"
+    #   telegram: "Saved Messages"
+  auto_send: false          # OFF by default; applies ONLY to trusted_contacts & plain text
+  trusted_contacts: []
+  typing_delay_min_ms: 45
+  typing_delay_max_ms: 130

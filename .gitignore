@@ -1,0 +1,17 @@
+.venv/
+.build_venv/
+build/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+agent.log*
+debug.log*
+audit.log*
+trash_backup/
+.edith_pids/
+voice_notes/
+voiceprint.npy
+missed_calls.jsonl
+setup_state.json
+.DS_Store

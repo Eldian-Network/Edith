@@ -1,0 +1,451 @@
+"""Phase 9: WhatsApp & Telegram Screen-Control Messaging (Draft-First, Ban-Safe).
+
+Strict safety & anti-ban invariants:
+- WhatsApp: screen control ONLY on WhatsApp Desktop / Web. Drafts and stops so
+  the user taps Send manually (optional auto_send is OFF by default and ONLY
+  applies to trusted_contacts + plain text).
+- Telegram: screen control ONLY via macOS Accessibility on Telegram Desktop.
+  NEVER uses any session string, userbot, or API login on the user's account.
+- Allowed-list only: Edith may only message contacts listed in config.yaml
+  (`messaging.allowed_contacts`).
+- Dangerous rules requiring Touch ID (and never auto-sent):
+  * sending to more than one person
+  * any message containing money amounts/payment terms, URLs/links, or files
+  * any addition/removal on `messaging.trusted_contacts` (Edith repeats contact
+    name + phone number aloud BEFORE prompting Touch ID, then persists & logs)
+- Human-like typing/clicking delays so screen control is never robotic.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from mac_agent.config import EdithConfig
+from mac_agent.logging_setup import get_agent_logger, log_audit_event
+from mac_agent.safety import SafetyGate
+from mac_agent.tools import ToolRegistry, ToolSpec
+from mac_agent.voice import speak_text
+
+_LINK_RE = re.compile(r"(https?://|www\.|\b[a-z0-9-]+\.(com|org|net|io|in|co|me|ly|gg|app)/?)", re.IGNORECASE)
+_MONEY_RE = re.compile(
+    r"(\$|₹|€|£|\b(usd|inr|rs\.?|rupees?|dollars?|pay|paid|payment|transfer|upi|venmo|zelle|send\s+\d+|money|bank|account\s+number|otp)\b)",
+    re.IGNORECASE,
+)
+
+
+def message_contains_link(text: str) -> bool:
+    return bool(_LINK_RE.search(text))
+
+
+def message_contains_money(text: str) -> bool:
+    return bool(_MONEY_RE.search(text))
+
+
+@dataclass
+class DraftResult:
+    platform: str
+    contact: str
+    typed: bool
+    attached_file: str | None
+    sent: bool
+    waiting_for_user_send: bool
+    detail: str
+
+
+class ScreenControlDriver:
+    """macOS Accessibility screen-control driver with human-like pacing."""
+
+    def __init__(
+        self,
+        *,
+        delay_min_ms: int = 45,
+        delay_max_ms: int = 130,
+        timeout: float = 15.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        osascript_fn: Callable[[str, float], subprocess.CompletedProcess[str]] | None = None,
+    ) -> None:
+        self.delay_min_ms = max(0, int(delay_min_ms))
+        self.delay_max_ms = max(self.delay_min_ms, int(delay_max_ms))
+        self.timeout = timeout
+        self._sleep = sleep_fn
+        self._osascript = osascript_fn or self._default_osascript
+
+    @staticmethod
+    def _default_osascript(script: str, timeout: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def human_pause(self, multiplier: float = 1.0) -> float:
+        ms = random.uniform(self.delay_min_ms, self.delay_max_ms) * multiplier
+        sec = ms / 1000.0
+        if sec > 0:
+            self._sleep(sec)
+        return sec
+
+    @staticmethod
+    def _esc(text: str) -> str:
+        return text.replace("\\", "\\\\").replace('"', '\\"')
+
+    def activate_app(self, app_name: str) -> None:
+        self._osascript(f'tell application "{self._esc(app_name)}" to activate', self.timeout)
+        self.human_pause(3.0)
+
+    def open_chat(self, app_name: str, search_query: str) -> None:
+        """Open search shortcut (Cmd+K / Cmd+F) in Desktop app, type contact, press Enter."""
+        self.activate_app(app_name)
+        shortcut = 'keystroke "k" using {command down}' if app_name == "Telegram" else 'keystroke "f" using {command down}'
+        self._osascript(f'tell application "System Events" to {shortcut}', self.timeout)
+        self.human_pause(2.5)
+        self.type_human(search_query)
+        self.human_pause(3.0)
+        self._osascript('tell application "System Events" to key code 36', self.timeout)  # Enter to select chat
+        self.human_pause(2.5)
+
+    def type_human(self, text: str) -> None:
+        """Type text in small natural chunks with randomized human-like pacing."""
+        idx = 0
+        while idx < len(text):
+            chunk_len = random.randint(1, 3)
+            chunk = text[idx : idx + chunk_len]
+            idx += chunk_len
+            self._osascript(
+                f'tell application "System Events" to keystroke "{self._esc(chunk)}"',
+                self.timeout,
+            )
+            self.human_pause(1.0)
+
+    def attach_file_via_clipboard(self, file_path: Path) -> None:
+        """Copy file to macOS clipboard and paste into active chat without pressing Send."""
+        posix = self._esc(str(file_path.resolve()))
+        self._osascript(f'set the clipboard to (POSIX file "{posix}")', self.timeout)
+        self.human_pause(2.0)
+        self._osascript('tell application "System Events" to keystroke "v" using {command down}', self.timeout)
+        self.human_pause(3.0)
+
+    def press_send(self) -> None:
+        self.human_pause(2.0)
+        self._osascript('tell application "System Events" to key code 36', self.timeout)
+
+
+class MessagingManager:
+    """Draft-first WhatsApp & Telegram messaging via macOS screen control only."""
+
+    def __init__(
+        self,
+        config: EdithConfig,
+        *,
+        safety_gate: SafetyGate | None = None,
+        driver: ScreenControlDriver | None = None,
+        speak_fn: Callable[[str], bool] | None = None,
+    ) -> None:
+        self.config = config
+        self.safety_gate = safety_gate
+        msg_cfg = self._msg_cfg()
+        self.driver = driver or ScreenControlDriver(
+            delay_min_ms=int(msg_cfg.get("typing_delay_min_ms", 45)),
+            delay_max_ms=int(msg_cfg.get("typing_delay_max_ms", 130)),
+            timeout=config.timeout("screen_control"),
+        )
+        tts_voice = config.raw.get("voice", {}).get("tts_voice", "Samantha")
+        self._speak = speak_fn or (lambda txt: speak_text(txt, voice=tts_voice))
+        self._log = get_agent_logger()
+
+    def _msg_cfg(self) -> dict[str, Any]:
+        return self.config.raw.setdefault("messaging", {})
+
+    def allowed_contacts(self) -> dict[str, dict[str, Any]]:
+        return dict(self._msg_cfg().get("allowed_contacts", {}))
+
+    def trusted_contacts(self) -> list[str]:
+        return list(self._msg_cfg().get("trusted_contacts", []))
+
+    def auto_send_enabled(self) -> bool:
+        return bool(self._msg_cfg().get("auto_send", False))
+
+    def _resolve_contact(self, contact_name: str) -> tuple[str, dict[str, Any]] | None:
+        allowed = self.allowed_contacts()
+        target = contact_name.strip().lower()
+        for cname, info in allowed.items():
+            if cname.strip().lower() == target:
+                return cname, (info if isinstance(info, dict) else {"phone": str(info)})
+        return None
+
+    def _is_trusted(self, canonical_name: str) -> bool:
+        return any(t.strip().lower() == canonical_name.lower() for t in self.trusted_contacts())
+
+    def draft_message(
+        self,
+        *,
+        platform: str,
+        contacts: list[str],
+        message: str = "",
+        attachment_path: str | None = None,
+    ) -> str:
+        """Draft (and optionally auto-send ONLY if trusted + plain text + auto_send=true)."""
+        plat = platform.strip().lower()
+        if plat not in ("whatsapp", "telegram"):
+            raise ValueError("Platform must be 'whatsapp' or 'telegram'.")
+        if not contacts:
+            raise ValueError("At least one contact name is required.")
+
+        # 1. Verify every contact is on allowed_contacts in config.yaml
+        resolved: list[tuple[str, dict[str, Any]]] = []
+        for raw_c in contacts:
+            found = self._resolve_contact(raw_c)
+            if found is None:
+                allowed_names = ", ".join(sorted(self.allowed_contacts().keys())) or "(none configured)"
+                raise ValueError(
+                    f"Contact '{raw_c}' is not on messaging.allowed_contacts in config.yaml. "
+                    f"Edith may only message allowed contacts: {allowed_names}"
+                )
+            resolved.append(found)
+
+        # 2. Check danger rules: multiple recipients, money, links, or file attachment
+        has_multiple = len(resolved) > 1
+        has_money = message_contains_money(message)
+        has_link = message_contains_link(message)
+        has_file = bool(attachment_path)
+
+        file_obj: Path | None = None
+        if has_file:
+            file_obj = Path(str(attachment_path)).expanduser().resolve()
+            if not file_obj.exists() or not file_obj.is_file():
+                raise FileNotFoundError(f"Attachment file not found: {file_obj}")
+
+        reasons: list[str] = []
+        if has_multiple:
+            reasons.append("multiple recipients")
+        if has_money:
+            reasons.append("money/payment content")
+        if has_link:
+            reasons.append("URL/link content")
+        if has_file:
+            reasons.append("file/voice-note attachment")
+
+        is_dangerous = bool(reasons)
+        if is_dangerous:
+            if self.safety_gate is None:
+                return f"Blocked: Touch ID SafetyGate required for dangerous message ({', '.join(reasons)})."
+            names_str = ", ".join(c[0] for c in resolved)
+            decision = self.safety_gate.authorize_dangerous(
+                tool_name=f"message_{plat}",
+                arguments={"platform": plat, "contacts": [c[0] for c in resolved], "has_file": has_file},
+                plain_description=f"Draft {plat.title()} message to {names_str} (flags: {', '.join(reasons)})",
+            )
+            if not decision.allowed:
+                log_audit_event(
+                    event_type="message_denied",
+                    tool_name=f"message_{plat}",
+                    tool_input={"contacts": [c[0] for c in resolved], "reasons": reasons},
+                    risk_level="dangerous",
+                    approval_required=True,
+                    approved=False,
+                    touch_id_result=decision.touch_id_status,
+                    result_summary=decision.reason,
+                )
+                return f"Message blocked by Touch ID: {decision.reason}"
+
+        app_name = "WhatsApp" if plat == "whatsapp" else "Telegram"
+        summaries: list[str] = []
+
+        for canonical_name, info in resolved:
+            handle = str(info.get(plat) or canonical_name)
+            self.driver.open_chat(app_name, handle)
+
+            if file_obj is not None:
+                self.driver.attach_file_via_clipboard(file_obj)
+            if message:
+                self.driver.type_human(message)
+
+            # Auto-send ONLY when ALL conditions hold:
+            # 1) messaging.auto_send is True in config.yaml
+            # 2) single recipient, plain text ONLY (no money, no links, no files)
+            # 3) contact is on messaging.trusted_contacts
+            can_auto_send = (
+                self.auto_send_enabled()
+                and not is_dangerous
+                and self._is_trusted(canonical_name)
+                and bool(message)
+            )
+            if can_auto_send:
+                self.driver.press_send()
+                summaries.append(f"Sent plain-text {app_name} message to trusted contact '{canonical_name}'.")
+            else:
+                attach_note = f" and attached '{file_obj.name}'" if file_obj else ""
+                summaries.append(
+                    f"Typed draft in {app_name} chat with '{canonical_name}'{attach_note} "
+                    "and stopped — waiting for you to tap Send."
+                )
+
+        result_text = "\n".join(summaries)
+        log_audit_event(
+            event_type="message_drafted",
+            tool_name=f"message_{plat}",
+            tool_input={"contacts": [c[0] for c in resolved], "auto_sent": can_auto_send if len(resolved) == 1 else False},
+            risk_level="dangerous" if is_dangerous else "safe",
+            approval_required=is_dangerous,
+            approved=True,
+            result_summary=result_text,
+        )
+        return result_text
+
+    # --- Trusted List Management (ALWAYS dangerous + spoken readback + Touch ID) ---
+
+    def modify_trusted_list(self, action: str, contact_name: str) -> str:
+        """Add or remove a contact on messaging.trusted_contacts. ALWAYS requires Touch ID + readback."""
+        act = action.strip().lower()
+        if act not in ("add", "remove"):
+            raise ValueError("Action must be 'add' or 'remove'.")
+
+        found = self._resolve_contact(contact_name)
+        if found is None:
+            raise ValueError(
+                f"Contact '{contact_name}' is not in messaging.allowed_contacts. "
+                "Add them to config.yaml allowed_contacts first."
+            )
+        canonical_name, info = found
+        phone_number = str(info.get("phone", "unknown number"))
+
+        # Repeat contact name and phone number aloud BEFORE asking for Touch ID
+        readback = (
+            f"You asked to {act} {canonical_name}, phone number {phone_number}, "
+            f"{'to' if act == 'add' else 'from'} your trusted list. Please confirm with Touch ID."
+        )
+        self._speak(readback)
+
+        if self.safety_gate is None:
+            return "Blocked: Touch ID SafetyGate is required to change the trusted list."
+
+        decision = self.safety_gate.authorize_dangerous(
+            tool_name=f"trusted_list_{act}",
+            arguments={"action": act, "contact": canonical_name, "phone": phone_number},
+            plain_description=f"{act.title()} '{canonical_name}' ({phone_number}) {'to' if act == 'add' else 'from'} trusted auto-send list",
+        )
+        if not decision.allowed:
+            log_audit_event(
+                event_type="trusted_list_denied",
+                tool_name=f"trusted_list_{act}",
+                tool_input={"contact": canonical_name, "phone": phone_number},
+                risk_level="dangerous",
+                approval_required=True,
+                approved=False,
+                touch_id_result=decision.touch_id_status,
+                result_summary=decision.reason,
+            )
+            return f"Trusted list change denied by Touch ID: {decision.reason}"
+
+        trusted: list[str] = list(self._msg_cfg().get("trusted_contacts", []))
+        if act == "add":
+            if not any(t.lower() == canonical_name.lower() for t in trusted):
+                trusted.append(canonical_name)
+            msg = f"Added {canonical_name} ({phone_number}) to trusted list and saved config.yaml."
+        else:
+            trusted = [t for t in trusted if t.lower() != canonical_name.lower()]
+            msg = f"Removed {canonical_name} ({phone_number}) from trusted list and saved config.yaml."
+
+        self._msg_cfg()["trusted_contacts"] = trusted
+        self.config.save()
+        self._log.info(msg)
+        log_audit_event(
+            event_type="trusted_list_updated",
+            tool_name=f"trusted_list_{act}",
+            tool_input={"contact": canonical_name, "phone": phone_number},
+            risk_level="dangerous",
+            approval_required=True,
+            approved=True,
+            touch_id_result=decision.touch_id_status,
+            result_summary=msg,
+        )
+        return msg
+
+
+def register_messaging_tools(
+    registry: ToolRegistry,
+    config: EdithConfig,
+    *,
+    safety_gate: SafetyGate | None = None,
+    brain: Any | None = None,
+    manager: MessagingManager | None = None,
+) -> MessagingManager:
+    """Register WhatsApp & Telegram screen-control tools and trusted-list management tools."""
+    mgr = manager or MessagingManager(config, safety_gate=safety_gate)
+
+    registry.register(
+        ToolSpec(
+            name="draft_whatsapp_message",
+            description=(
+                "Draft a message or attach a voice note/file in WhatsApp Desktop via screen control "
+                "and STOP so the user taps Send. Only works for allowed_contacts in config.yaml."
+            ),
+            parameters={
+                "contact": {"type": "string", "description": "Allowed contact name from config.yaml."},
+                "message": {"type": "string", "description": "Message text to type into the chat."},
+                "attachment_path": {"type": "string", "description": "Optional path to a voice note or file to attach."},
+            },
+            required=["contact"],
+            func=lambda contact, message="", attachment_path=None: mgr.draft_message(
+                platform="whatsapp",
+                contacts=[contact],
+                message=message,
+                attachment_path=attachment_path,
+            ),
+            risk_level="safe",
+            preview_fn=lambda a: f"Draft WhatsApp message to '{a.get('contact')}' (stops before Send)",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="draft_telegram_message",
+            description=(
+                "Draft a message or attach a voice note/file in Telegram Desktop via macOS Accessibility "
+                "screen control ONLY (never session strings/userbots) and STOP so the user taps Send."
+            ),
+            parameters={
+                "contact": {"type": "string", "description": "Allowed contact name from config.yaml."},
+                "message": {"type": "string", "description": "Message text to type into the chat."},
+                "attachment_path": {"type": "string", "description": "Optional path to a voice note or file to attach."},
+            },
+            required=["contact"],
+            func=lambda contact, message="", attachment_path=None: mgr.draft_message(
+                platform="telegram",
+                contacts=[contact],
+                message=message,
+                attachment_path=attachment_path,
+            ),
+            risk_level="safe",
+            preview_fn=lambda a: f"Draft Telegram Desktop message to '{a.get('contact')}' (stops before Send)",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="trusted_list_add",
+            description="Add an allowed contact to messaging.trusted_contacts (speaks contact name & number, requires Touch ID).",
+            parameters={"contact_name": {"type": "string", "description": "Contact name from allowed_contacts."}},
+            required=["contact_name"],
+            func=lambda contact_name: mgr.modify_trusted_list("add", contact_name),
+            risk_level="dangerous",
+            preview_fn=lambda a: f"Add '{a.get('contact_name')}' to trusted auto-send list",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="trusted_list_remove",
+            description="Remove a contact from messaging.trusted_contacts (speaks contact name & number, requires Touch ID).",
+            parameters={"contact_name": {"type": "string", "description": "Contact name to remove."}},
+            required=["contact_name"],
+            func=lambda contact_name: mgr.modify_trusted_list("remove", contact_name),
+            risk_level="dangerous",
+            preview_fn=lambda a: f"Remove '{a.get('contact_name')}' from trusted auto-send list",
+        )
+    )
+    return mgr
