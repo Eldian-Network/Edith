@@ -42,17 +42,150 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
+DEFAULT_PRONUNCIATIONS: dict[str, str] = {
+    "macOS": "Mac O S",
+    "iOS": "I O S",
+    "SSH": "S S H",
+    "Ollama": "Oh-lah-mah",
+    "Pyrogram": "Pie-roh-gram",
+    "WhatsApp": "Watts-app",
+    "ntfy.sh": "notify",
+    "ntfy": "notify",
+    "PID": "process I D",
+    "API": "A P I",
+    "DMG": "D M G",
+    "CLI": "command line",
+    "JSON": "Jason",
+}
+
+_KOKORO_CACHE: dict[str, Any] = {"instance": None, "path": None}
+
+
+def prepare_text_for_speech(
+    text: str,
+    pronunciations: dict[str, str] | None = None,
+) -> str:
+    """Clean markdown, symbols, paths, and technical jargon for crisp, natural spoken pronunciation."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+
+    # Strip markdown links [label](url) -> label, and bare URLs -> "a link"
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"https?://\S+", "a link", cleaned)
+
+    # Convert snake_case identifiers (e.g. bot_status -> bot status) before stripping markdown underscores
+    cleaned = re.sub(r"\b([a-zA-Z]+)_([a-zA-Z0-9_]+)\b", lambda m: f"{m.group(1)} {m.group(2).replace('_', ' ')}", cleaned)
+
+    # Strip markdown formatting characters (bold, italics, backticks, headings, bullet prefixes)
+    cleaned = re.sub(r"[`*_~]+", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*#{1,6}\s*", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*[-•]\s+", "", cleaned)
+
+    # Convert file paths like /Users/foo/bar.txt -> bar.txt so speech isn't robotic
+    cleaned = re.sub(r"(?:/[\w.\-]+){2,}/([\w.\-]+)", r"\1", cleaned)
+
+    # Replace arrows
+    cleaned = cleaned.replace("->", " to ").replace("=>", " to ")
+
+    # Expand units nicely (e.g., 35.2 GB -> 35.2 gigabytes, 85% -> 85 percent)
+    cleaned = re.sub(r"(\d+(?:\.\d+)?)\s*GB\b", r"\1 gigabytes", cleaned)
+    cleaned = re.sub(r"(\d+(?:\.\d+)?)\s*MB\b", r"\1 megabytes", cleaned)
+    cleaned = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 percent", cleaned)
+
+    # Apply pronunciation dictionary (longer keys first to avoid partial collisions)
+    merged = dict(DEFAULT_PRONUNCIATIONS)
+    if pronunciations:
+        merged.update(pronunciations)
+    for term in sorted(merged.keys(), key=len, reverse=True):
+        spoken = merged[term]
+        cleaned = re.sub(rf"\b{re.escape(term)}\b", spoken, cleaned, flags=re.IGNORECASE)
+
+    # Normalize line breaks to gentle pauses and collapse excess spaces
+    cleaned = re.sub(r"\s*\n+\s*", ". ", cleaned)
+    cleaned = re.sub(r"\.\s*\.", ".", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def find_kokoro_files(data_dir: Path | None = None) -> tuple[Path, Path] | None:
+    """Locate kokoro-v1.0.onnx and voices-v1.0.bin in local or Application Support model folders."""
+    search_dirs: list[Path] = []
+    if data_dir is not None:
+        search_dirs.extend([data_dir / "models", data_dir])
+    app_support = Path.home() / "Library" / "Application Support" / "Edith"
+    search_dirs.extend([app_support / "models", app_support])
+    project_root = Path(__file__).resolve().parent.parent
+    search_dirs.extend([project_root / "models", project_root])
+
+    for d in search_dirs:
+        try:
+            model_p = d / "kokoro-v1.0.onnx"
+            voices_p = d / "voices-v1.0.bin"
+            if model_p.exists() and voices_p.exists():
+                return model_p, voices_p
+        except OSError:
+            continue
+    return None
+
+
+def get_kokoro_instance(data_dir: Path | None = None) -> Any | None:
+    """Load and cache the local Kokoro neural TTS engine if installed and model files exist."""
+    files = find_kokoro_files(data_dir)
+    if files is None:
+        return None
+    model_p, voices_p = files
+    if _KOKORO_CACHE["instance"] is not None and _KOKORO_CACHE["path"] == str(model_p):
+        return _KOKORO_CACHE["instance"]
+    try:
+        from kokoro_onnx import Kokoro  # type: ignore
+
+        inst = Kokoro(str(model_p), str(voices_p))
+        _KOKORO_CACHE["instance"] = inst
+        _KOKORO_CACHE["path"] = str(model_p)
+        return inst
+    except Exception as exc:
+        get_debug_logger().debug("Kokoro TTS unavailable: %s", exc)
+        return None
+
+
 def speak_text(
     text: str,
     *,
     voice: str = "Samantha",
-    rate: int | None = None,
+    rate: int | None = 178,
     timeout: float = 30.0,
+    engine: str = "auto",
+    kokoro_voice: str = "af_heart",
+    kokoro_speed: float = 0.96,
+    pronunciations: dict[str, str] | None = None,
+    data_dir: Path | None = None,
 ) -> bool:
-    """Speak text aloud on macOS using the built-in `say` command."""
-    cleaned = text.strip()
+    """Speak text aloud with refined pronunciation (local Kokoro neural TTS first, macOS `say` fallback)."""
+    cleaned = prepare_text_for_speech(text, pronunciations=pronunciations)
     if not cleaned:
         return False
+
+    # 1. Prefer local neural Kokoro TTS when available for human-like refined pronunciation
+    if engine in ("auto", "kokoro"):
+        kokoro = get_kokoro_instance(data_dir)
+        if kokoro is not None:
+            try:
+                import sounddevice as sd  # type: ignore
+
+                samples, sr = kokoro.create(
+                    cleaned,
+                    voice=kokoro_voice,
+                    speed=kokoro_speed,
+                    lang="en-us",
+                )
+                sd.play(samples, sr)
+                sd.wait()
+                return True
+            except Exception as exc:
+                get_debug_logger().debug("Kokoro playback failed, falling back to say: %s", exc)
+
+    # 2. Fallback: refined macOS `say` with measured rate
     cmd = ["say"]
     if voice:
         cmd.extend(["-v", voice])
@@ -118,14 +251,50 @@ class LocalSTT:
         except Exception:
             return str(audio_path)
 
+    def _build_initial_prompt(self) -> str:
+        """Build a domain prompt so Whisper accurately recognizes 'Edith', contacts, apps, and bots."""
+        terms = [
+            self.config.wake_phrase,
+            self.config.agent_name,
+            "Safari",
+            "WhatsApp",
+            "Telegram",
+            "Notes",
+            "Touch ID",
+            "busy mode",
+            "deep voice",
+            "heavy voice",
+            "normal voice",
+            "system status",
+        ]
+        terms.extend(self.config.raw.get("bots", {}).keys())
+        terms.extend(self.config.raw.get("phone", {}).get("allowed_contacts", {}).keys())
+        terms.extend(self.config.raw.get("messaging", {}).get("allowed_contacts", {}).keys())
+        terms.extend(self.config.raw.get("phone", {}).get("allowed_shortcuts", []))
+        deduped = list(dict.fromkeys(str(t) for t in terms if t))
+        return "Commands for " + ", ".join(deduped[:30]) + "."
+
     def transcribe_file(self, audio_path: str | Path) -> str:
-        """Transcribe a local audio file within config.timeout('stt')."""
+        """Transcribe a local audio file within config.timeout('stt') with refined accuracy."""
         timeout = self.config.timeout("stt")
         model = self._ensure_model()
         audio_input = self._load_wav_float32(audio_path)
+        beam_size = int(self._voice_cfg.get("stt_beam_size", 5))
+        language = self._voice_cfg.get("stt_language", "en")
+        initial_prompt = self._build_initial_prompt()
 
         def _do_transcribe() -> str:
-            segments, _info = model.transcribe(audio_input, beam_size=1)
+            try:
+                segments, _info = model.transcribe(
+                    audio_input,
+                    beam_size=beam_size,
+                    language=language,
+                    vad_filter=True,
+                    initial_prompt=initial_prompt,
+                )
+            except TypeError:
+                # Compatibility with minimal mock models in unit tests
+                segments, _info = model.transcribe(audio_input, beam_size=beam_size)
             return " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -168,13 +337,16 @@ class WakeWordDetector:
         return any(float(score) >= self.threshold for score in scores.values())
 
     def extract_command_from_transcript(self, transcript: str) -> str | None:
-        """Check for wake phrase ('Hey Edith' or 'Edith') and return the trailing command."""
+        """Check for wake phrase ('Hey Edith', phonetic variants, or 'Edith') and return the trailing command."""
         text = transcript.strip()
         if not text:
             return None
         patterns = [
             re.escape(self.wake_phrase),
             re.escape(self.config.agent_name),
+            r"hey\s+edit(?:h)?",
+            r"hey\s+edie",
+            r"hey\s+adith",
         ]
         regex = re.compile(rf"^(?:{'|'.join(patterns)})[\s,.:!?-]+(.+)$", re.IGNORECASE)
         match = regex.match(text)
@@ -310,7 +482,23 @@ class VoiceAssistant:
         self.speaker_verifier = speaker_verifier or SpeakerVerifier(config)
         self._voice_cfg = config.raw.get("voice", {})
         tts_voice = self._voice_cfg.get("tts_voice", "Samantha")
-        self._speak = speak_fn or (lambda txt: speak_text(txt, voice=tts_voice))
+        tts_rate = int(self._voice_cfg.get("tts_rate", 178))
+        tts_engine = str(self._voice_cfg.get("tts_engine", "auto"))
+        kokoro_voice = str(self._voice_cfg.get("kokoro_voice", "af_heart"))
+        kokoro_speed = float(self._voice_cfg.get("kokoro_speed", 0.96))
+        pronunciations = self._voice_cfg.get("pronunciations")
+        self._speak = speak_fn or (
+            lambda txt: speak_text(
+                txt,
+                voice=tts_voice,
+                rate=tts_rate,
+                engine=tts_engine,
+                kokoro_voice=kokoro_voice,
+                kokoro_speed=kokoro_speed,
+                pronunciations=pronunciations,
+                data_dir=config.data_dir,
+            )
+        )
         self.muted = False
         self._stop_event = threading.Event()
         self._log = get_agent_logger()

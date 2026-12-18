@@ -52,6 +52,8 @@ server:
 # Phase 5 & 10: Local Voice pipeline
 voice:
   stt_model: base
+  stt_language: en
+  stt_beam_size: 5
   stt_device: cpu
   stt_compute_type: int8
   wake_word_model: hey_jarvis
@@ -59,9 +61,27 @@ voice:
   speaker_verification_enabled: true
   speaker_threshold: 0.72
   voiceprint_path: voiceprint.npy
-  tts_voice: Samantha
+  tts_engine: auto          # auto (kokoro neural TTS if downloaded, else refined macOS say)
+  tts_voice: Samantha       # macOS say voice (e.g. Samantha, Karen, Daniel, Tara, or Enhanced/Premium voices)
+  tts_rate: 178             # words per minute for macOS say (clear, unhurried pacing)
+  kokoro_voice: af_heart    # Kokoro neural voice (af_heart, af_bella, bf_emma, bm_george)
+  kokoro_speed: 0.96        # slightly measured natural pacing
+  pronunciations:
+    macOS: "Mac O S"
+    iOS: "I O S"
+    SSH: "S S H"
+    Ollama: "Oh-lah-mah"
+    Pyrogram: "Pie-roh-gram"
+    WhatsApp: "Watts-app"
+    ntfy.sh: "notify"
+    ntfy: "notify"
+    PID: "process I D"
+    API: "A P I"
+    DMG: "D M G"
+    CLI: "command line"
+    JSON: "Jason"
   push_to_talk_key: "<cmd>+<shift>+e"
-  voice_note_engine: auto   # auto (kokoro/piper if available, fallback macOS say -> m4a/wav)
+  voice_note_engine: auto   # auto (kokoro/piper if available, fallback macOS say -> wav)
   voice_note_dir: voice_notes
   voice_changer:
     preset: normal          # normal, deep, heavy

@@ -29,6 +29,7 @@ from typing import Any, Callable
 from mac_agent.config import EdithConfig
 from mac_agent.logging_setup import get_agent_logger
 from mac_agent.tools import ToolRegistry, ToolSpec
+from mac_agent.voice import get_kokoro_instance, prepare_text_for_speech
 
 
 @dataclass(frozen=True)
@@ -94,8 +95,9 @@ class VoiceNoteGenerator:
         return (self.output_dir / f"{stem}.wav").resolve()
 
     def generate(self, text: str, filename: str = "") -> Path:
-        """Synthesize text into a playable WAV voice note in Edith's own voice."""
-        cleaned = text.strip()
+        """Synthesize text into a playable WAV voice note in Edith's own refined voice."""
+        voice_cfg = self.config.raw.get("voice", {})
+        cleaned = prepare_text_for_speech(text, pronunciations=voice_cfg.get("pronunciations"))
         if not cleaned:
             raise ValueError("Voice note text must not be empty.")
         out_path = self._safe_output_path(filename)
@@ -114,28 +116,30 @@ class VoiceNoteGenerator:
                 self._log.info("Generated Edith voice note via Piper: %s", out_path)
                 return out_path
 
-        # 2. Try Kokoro ONNX if explicitly available
+        # 2. Try Kokoro neural ONNX TTS for studio-quality pronunciation
         if self.engine in ("auto", "kokoro"):
-            try:
-                import soundfile as sf  # type: ignore
-                from kokoro_onnx import Kokoro  # type: ignore
+            kokoro = get_kokoro_instance(self.config.data_dir)
+            if kokoro is not None:
+                try:
+                    import soundfile as sf  # type: ignore
 
-                model_path = self.config.data_dir / "kokoro-v1.0.onnx"
-                voices_path = self.config.data_dir / "voices-v1.0.bin"
-                if model_path.exists() and voices_path.exists():
-                    kokoro = Kokoro(str(model_path), str(voices_path))
-                    samples, sr = kokoro.create(cleaned, voice="af_sarah", speed=1.0, lang="en-us")
+                    kvoice = str(voice_cfg.get("kokoro_voice", "af_heart"))
+                    kspeed = float(voice_cfg.get("kokoro_speed", 0.96))
+                    samples, sr = kokoro.create(cleaned, voice=kvoice, speed=kspeed, lang="en-us")
                     sf.write(str(out_path), samples, sr)
-                    self._log.info("Generated Edith voice note via Kokoro: %s", out_path)
+                    self._log.info("Generated Edith voice note via Kokoro (%s): %s", kvoice, out_path)
                     return out_path
-            except ImportError:
-                pass
+                except Exception:
+                    pass
 
         # 3. Guaranteed built-in macOS local synthesis via `say` -> WAV
+        tts_rate = str(int(voice_cfg.get("tts_rate", 178)))
         cmd = [
             "say",
             "-v",
             self.tts_voice,
+            "-r",
+            tts_rate,
             "-o",
             str(out_path),
             "--data-format=LEI16@22050",

@@ -17,7 +17,13 @@ from mac_agent.config import load_config
 from mac_agent.logging_setup import setup_logging
 from mac_agent.safety import SafetyGate
 from mac_agent.tools import build_core_registry
-from mac_agent.voice import LocalSTT, SpeakerVerifier, VoiceAssistant, WakeWordDetector
+from mac_agent.voice import (
+    LocalSTT,
+    SpeakerVerifier,
+    VoiceAssistant,
+    WakeWordDetector,
+    prepare_text_for_speech,
+)
 
 
 def _make_voice_config(tmp_path: Path):
@@ -197,3 +203,22 @@ def test_mute_and_push_to_talk(tmp_path: Path) -> None:
     assert res_ptt.accepted is True
     assert res_ptt.reply == "All good."
     assert spoken == ["All good."]
+
+
+def test_refined_pronunciation_cleanup_and_fuzzy_wake_word(tmp_path: Path) -> None:
+    raw = "**macOS** disk has `35.5 GB` free (75%). Check `bot_status` via SSH on Ollama -> https://example.com"
+    cleaned = prepare_text_for_speech(raw)
+    assert "**" not in cleaned
+    assert "`" not in cleaned
+    assert "Mac O S" in cleaned
+    assert "35.5 gigabytes" in cleaned
+    assert "75 percent" in cleaned
+    assert "bot status" in cleaned
+    assert "S S H" in cleaned
+    assert "Oh-lah-mah" in cleaned
+    assert "a link" in cleaned
+
+    cfg = _make_voice_config(tmp_path)
+    detector = WakeWordDetector(cfg)
+    assert detector.extract_command_from_transcript("Hey Edit, open Safari") == "open Safari"
+    assert detector.extract_command_from_transcript("Hey Adith check battery") == "check battery"
