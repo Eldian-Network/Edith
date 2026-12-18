@@ -7,9 +7,17 @@ User config.yaml, logs, and trash_backup are stored at:
 """
 
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files
 
 block_cipher = None
 ROOT = Path(SPECPATH)
+
+extra_datas = []
+for pkg in ("faster_whisper", "espeakng_loader", "kokoro_onnx"):
+    try:
+        extra_datas.extend(collect_data_files(pkg))
+    except Exception:
+        pass
 
 a = Analysis(
     [str(ROOT / "mac_agent" / "app_entry.py")],
@@ -18,6 +26,7 @@ a = Analysis(
     datas=[
         (str(ROOT / "config.yaml"), "."),
         (str(ROOT / "TROUBLESHOOTING.md"), "."),
+        *extra_datas,
     ],
     hiddenimports=[
         "LocalAuthentication",

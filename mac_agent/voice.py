@@ -295,6 +295,17 @@ class LocalSTT:
             except TypeError:
                 # Compatibility with minimal mock models in unit tests
                 segments, _info = model.transcribe(audio_input, beam_size=beam_size)
+            except Exception as exc:
+                if "silero_vad" in str(exc) or "NO_SUCHFILE" in str(exc):
+                    segments, _info = model.transcribe(
+                        audio_input,
+                        beam_size=beam_size,
+                        language=language,
+                        vad_filter=False,
+                        initial_prompt=initial_prompt,
+                    )
+                else:
+                    raise
             return " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
