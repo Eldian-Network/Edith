@@ -274,3 +274,29 @@ def test_fuzzy_app_name_resolution() -> None:
     assert resolve_app_name("Nicegram", installed) == "Nicegram"
     assert resolve_app_name("chrome", installed) == "Google Chrome"
     assert resolve_app_name("brave", installed) == "Brave Browser"
+
+
+def test_agent_accepts_7b_shorthand_tool_call_and_still_rejects_unknown(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path, mode="normal")
+    called: list[str] = []
+    reg = ToolRegistry()
+    reg.register(
+        ToolSpec(
+            name="open_app",
+            description="Open app",
+            parameters={"app_name": {"type": "string"}},
+            required=["app_name"],
+            func=lambda app_name: (called.append(app_name) or f"Opened {app_name}"),
+            risk_level="safe",
+        )
+    )
+    brain = MagicMock(spec=Brain)
+    # Shorthand output that qwen2.5:7b commonly emits
+    brain.chat.side_effect = [
+        json.dumps({"action": "open_app", "app_name": "Nicegram"}),
+        json.dumps({"action": "final_answer", "answer": "Nicegram is open."}),
+    ]
+    agent = Agent(cfg, brain, reg)
+    out = agent.handle_message("open nice gram")
+    assert out == "Nicegram is open."
+    assert called == ["Nicegram"]

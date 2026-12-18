@@ -85,6 +85,25 @@ class ScreenControlDriver:
             timeout=timeout,
         )
 
+    def _run_osa(self, script: str) -> str:
+        """Execute AppleScript and raise a clear permission/runtime error if macOS blocks it."""
+        proc = self._osascript(script, self.timeout)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip() or f"osascript exited with code {proc.returncode}"
+            if "not allowed assistive access" in err.lower() or "-25211" in err or "-1719" in err:
+                raise PermissionError(
+                    "macOS Accessibility permission is not granted for Edith. "
+                    "Open System Settings -> Privacy & Security -> Accessibility, "
+                    "remove & re-add Edith.app (turn ON), then try again."
+                )
+            if "not authorized to send apple events" in err.lower() or "-1743" in err:
+                raise PermissionError(
+                    "macOS Automation permission is not granted for Edith. "
+                    "Open System Settings -> Privacy & Security -> Automation and enable Edith."
+                )
+            raise RuntimeError(f"Screen control failed: {err}")
+        return proc.stdout.strip()
+
     def human_pause(self, multiplier: float = 1.0) -> float:
         ms = random.uniform(self.delay_min_ms, self.delay_max_ms) * multiplier
         sec = ms / 1000.0
@@ -97,48 +116,60 @@ class ScreenControlDriver:
         return text.replace("\\", "\\\\").replace('"', '\\"')
 
     def activate_app(self, app_name: str) -> None:
-        self._osascript(f'tell application "{self._esc(app_name)}" to activate', self.timeout)
-        self.human_pause(3.0)
+        self._run_osa(f'tell application "{self._esc(app_name)}" to activate')
+        self.human_pause(4.0)
 
     def open_chat(self, app_name: str, search_query: str) -> None:
-        """Open search shortcut (Cmd+K / Cmd+F) in Desktop app, type contact, press Enter."""
+        """Open chat search in WhatsApp/Telegram/Nicegram Desktop, select contact, focus message box."""
         self.activate_app(app_name)
-        shortcut = (
-            'keystroke "k" using {command down}'
-            if app_name in ("Telegram", "Nicegram")
-            else 'keystroke "f" using {command down}'
-        )
-        self._osascript(f'tell application "System Events" to {shortcut}', self.timeout)
-        self.human_pause(2.5)
-        self.type_human(search_query)
-        self.human_pause(3.0)
-        self._osascript('tell application "System Events" to key code 36', self.timeout)  # Enter to select chat
-        self.human_pause(2.5)
+        if app_name == "WhatsApp":
+            # Native macOS WhatsApp: File -> Search (Cmd+F) focuses the chat-list search bar
+            self._run_osa(
+                'tell application "System Events" to tell process "WhatsApp" to keystroke "f" using {command down}'
+            )
+            self.human_pause(3.0)
+            # Clear any prior search text cleanly
+            self._run_osa('tell application "System Events" to keystroke "a" using {command down}')
+            self.human_pause(1.0)
+            self.type_human(search_query)
+            self.human_pause(5.0)
+            # Select top matching chat (Down arrow + Enter)
+            self._run_osa('tell application "System Events" to key code 125')
+            self.human_pause(1.5)
+            self._run_osa('tell application "System Events" to key code 36')
+            self.human_pause(3.5)
+        else:
+            # Telegram / Nicegram Desktop: Cmd+K opens quick chat search
+            self._run_osa('tell application "System Events" to keystroke "k" using {command down}')
+            self.human_pause(2.5)
+            self.type_human(search_query)
+            self.human_pause(3.5)
+            self._run_osa('tell application "System Events" to key code 36')
+            self.human_pause(2.5)
 
     def type_human(self, text: str) -> None:
-        """Type text in small natural chunks with randomized human-like pacing."""
+        """Type text in natural chunks with randomized human-like pacing (verifying Accessibility succeeds)."""
         idx = 0
         while idx < len(text):
-            chunk_len = random.randint(1, 3)
+            chunk_len = random.randint(2, 5)
             chunk = text[idx : idx + chunk_len]
             idx += chunk_len
-            self._osascript(
-                f'tell application "System Events" to keystroke "{self._esc(chunk)}"',
-                self.timeout,
+            self._run_osa(
+                f'tell application "System Events" to keystroke "{self._esc(chunk)}"'
             )
             self.human_pause(1.0)
 
     def attach_file_via_clipboard(self, file_path: Path) -> None:
         """Copy file to macOS clipboard and paste into active chat without pressing Send."""
         posix = self._esc(str(file_path.resolve()))
-        self._osascript(f'set the clipboard to (POSIX file "{posix}")', self.timeout)
+        self._run_osa(f'set the clipboard to (POSIX file "{posix}")')
         self.human_pause(2.0)
-        self._osascript('tell application "System Events" to keystroke "v" using {command down}', self.timeout)
+        self._run_osa('tell application "System Events" to keystroke "v" using {command down}')
         self.human_pause(3.0)
 
     def press_send(self) -> None:
         self.human_pause(2.0)
-        self._osascript('tell application "System Events" to key code 36', self.timeout)
+        self._run_osa('tell application "System Events" to key code 36')
 
 
 class MessagingManager:

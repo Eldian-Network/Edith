@@ -276,19 +276,51 @@ class Agent:
         return result
 
     def _parse_model_step(self, raw_reply: str) -> tuple[str, Any]:
-        """Parse and validate a model reply into ('final_answer', str) or ('tool_call', (spec, args))."""
+        """Parse and validate a model reply into ('final_answer', str) or ('tool_call', (spec, args)).
+
+        Accepts both canonical format:
+          {"action": "tool_call", "tool": "<name>", "arguments": {...}}
+        and common 7B local-model shorthand (still strictly validated against ToolRegistry):
+          {"action": "<registered_tool_name>", ...params...}
+          {"tool": "<registered_tool_name>", "arguments": {...}}
+        """
         obj = _extract_json_object(raw_reply)
         action = obj.get("action")
+
         if action == "final_answer":
             answer = obj.get("answer")
             if not isinstance(answer, str) or not answer.strip():
                 raise ToolValidationError("final_answer must contain a non-empty string 'answer'.")
             return "final_answer", answer.strip()
+
         if action == "tool_call":
             tool_name = obj.get("tool")
             arguments = obj.get("arguments", {})
             spec, validated_args = self.registry.validate_call(tool_name, arguments)
             return "tool_call", (spec, validated_args)
+
+        # Shorthand 1: {"action": "<registered_tool_name>", "arguments": {...}} or flat args
+        if isinstance(action, str) and self.registry.has(action):
+            if "arguments" in obj and isinstance(obj["arguments"], dict):
+                arguments = obj["arguments"]
+            else:
+                arguments = {k: v for k, v in obj.items() if k not in ("action", "tool")}
+                # Handle {"action": "open_app", "tool": "WhatsApp"} edge case where model put single arg in 'tool'
+                spec_obj = self.registry.get(action)
+                if not arguments and "tool" in obj and spec_obj and len(spec_obj.required) == 1:
+                    arguments = {spec_obj.required[0]: obj["tool"]}
+            spec, validated_args = self.registry.validate_call(action, arguments)
+            return "tool_call", (spec, validated_args)
+
+        # Shorthand 2: {"tool": "<registered_tool_name>", "arguments": {...}} without "action"
+        if action is None and isinstance(obj.get("tool"), str) and self.registry.has(obj["tool"]):
+            tool_name = obj["tool"]
+            arguments = obj.get("arguments")
+            if arguments is None:
+                arguments = {k: v for k, v in obj.items() if k != "tool"}
+            spec, validated_args = self.registry.validate_call(tool_name, arguments)
+            return "tool_call", (spec, validated_args)
+
         raise ToolValidationError(
             f"Malformed response: 'action' must be 'tool_call' or 'final_answer', got {action!r}"
         )
@@ -331,7 +363,8 @@ class Agent:
                 )
                 fix_prompt = (
                     f"Your previous JSON response was invalid ({exc}). "
-                    "Fix it now. Respond ONLY with a valid JSON object matching either "
+                    "Fix it now. Do NOT claim you completed an action in a final_answer if you have not called the tool yet. "
+                    "Respond ONLY with a valid JSON object matching either "
                     '{"action": "tool_call", "tool": "<registered_tool>", "arguments": {...}} '
                     'or {"action": "final_answer", "answer": "..."}.'
                 )

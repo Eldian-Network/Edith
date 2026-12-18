@@ -281,7 +281,7 @@ class LocalSTT:
         deduped = list(dict.fromkeys(str(t) for t in terms if t))
         return "Commands for " + ", ".join(deduped[:30]) + "."
 
-    def transcribe_file(self, audio_path: str | Path) -> str:
+    def transcribe_file(self, audio_path: str | Path, *, use_vad: bool = False) -> str:
         """Transcribe a local audio file within config.timeout('stt') with refined accuracy."""
         timeout = self.config.timeout("stt")
         model = self._ensure_model()
@@ -296,7 +296,9 @@ class LocalSTT:
                     audio_input,
                     beam_size=beam_size,
                     language=language,
-                    vad_filter=True,
+                    vad_filter=use_vad,
+                    condition_on_previous_text=False,
+                    no_speech_threshold=0.65,
                     initial_prompt=initial_prompt,
                 )
             except TypeError:
@@ -309,6 +311,7 @@ class LocalSTT:
                         beam_size=beam_size,
                         language=language,
                         vad_filter=False,
+                        condition_on_previous_text=False,
                         initial_prompt=initial_prompt,
                     )
                 else:
@@ -362,11 +365,16 @@ class WakeWordDetector:
         patterns = [
             re.escape(self.wake_phrase),
             re.escape(self.config.agent_name),
-            r"hey\s+edit(?:h)?",
-            r"hey\s+edie",
-            r"hey\s+adith",
+            r"(?:hey|hi|okay|ok)\s+edit(?:h)?",
+            r"(?:hey|hi|okay|ok)\s+edie",
+            r"(?:hey|hi|okay|ok)\s+adith",
+            r"(?:hey|hi|okay|ok)\s+idith",
+            r"(?:hey|hi|okay|ok)\s+eat\s+it",
+            r"edit(?:h)?",
+            r"adith",
         ]
-        regex = re.compile(rf"^(?:{'|'.join(patterns)})[\s,.:!?-]+(.+)$", re.IGNORECASE)
+        # Allow optional brief filler or punctuation before the wake phrase
+        regex = re.compile(rf"^(?:(?:uh|um|so|and)[\s,]+)?(?:{'|'.join(patterns)})[\s,.:!?-]+(.+)$", re.IGNORECASE)
         match = regex.match(text)
         if match:
             return match.group(1).strip()
@@ -379,8 +387,14 @@ class WakeWordDetector:
             self.wake_phrase.lower(),
             self.config.agent_name.lower(),
             "hey edit",
+            "hi edith",
+            "hi edit",
+            "okay edith",
+            "ok edith",
             "hey edie",
             "hey adith",
+            "hey idith",
+            "adith",
             "edit",
         }
 
@@ -715,9 +729,10 @@ class HandsFreeVoiceLoop:
         *,
         sample_rate: int = 16000,
         chunk_ms: int = 100,
-        silence_seconds: float = 0.9,
-        max_utterance_seconds: float = 10.0,
-        speech_rms_threshold: float = 380.0,
+        silence_seconds: float = 1.0,
+        max_utterance_seconds: float = 12.0,
+        speech_rms_threshold: float = 160.0,
+        conversation_window_seconds: float = 14.0,
         on_status: Callable[[str], None] | None = None,
         on_turn: Callable[[VoiceTurnResult], None] | None = None,
     ) -> None:
@@ -727,6 +742,7 @@ class HandsFreeVoiceLoop:
         self.silence_chunks = max(2, int(silence_seconds * 1000 / chunk_ms))
         self.max_chunks = max(10, int(max_utterance_seconds * 1000 / chunk_ms))
         self.speech_rms_threshold = speech_rms_threshold
+        self.conversation_window_seconds = conversation_window_seconds
         self._on_status = on_status or (lambda _: None)
         self._on_turn = on_turn or (lambda _: None)
         self._stop_event = threading.Event()
@@ -734,6 +750,17 @@ class HandsFreeVoiceLoop:
         self._thread: threading.Thread | None = None
         self._awaiting_followup_until: float = 0.0
         self._log = get_agent_logger()
+
+    @staticmethod
+    def _play_chime() -> None:
+        try:
+            subprocess.Popen(
+                ["afplay", "/System/Library/Sounds/Tink.aiff"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
 
     @property
     def is_running(self) -> bool:
@@ -775,7 +802,8 @@ class HandsFreeVoiceLoop:
                 if not transcript:
                     return None
                 if self.va.wake_detector.is_wake_word_only(transcript):
-                    self._awaiting_followup_until = _time.monotonic() + 10.0
+                    self._play_chime()
+                    self._awaiting_followup_until = _time.monotonic() + self.conversation_window_seconds
                     self._on_status("speaking")
                     self.va._speak("Yes? I am listening.")
                     return VoiceTurnResult(
@@ -789,6 +817,7 @@ class HandsFreeVoiceLoop:
                 cmd = self.va.wake_detector.extract_command_from_transcript(transcript)
                 if not cmd:
                     return None
+                self._play_chime()
                 # Optional speaker filter (convenience only — Touch ID still protects dangerous actions)
                 verify_enabled = bool(self.va._voice_cfg.get("speaker_verification_enabled", True))
                 score = 1.0
@@ -799,6 +828,8 @@ class HandsFreeVoiceLoop:
                 reply = self.va.agent.handle_message(cmd)
                 self._on_status("speaking")
                 spoken = self.va._speak(reply)
+                # Keep listening conversationally for follow-ups (like Siri / ChatGPT Voice!)
+                self._awaiting_followup_until = _time.monotonic() + self.conversation_window_seconds
                 res = VoiceTurnResult(
                     accepted=True,
                     speaker_score=score,
@@ -810,15 +841,22 @@ class HandsFreeVoiceLoop:
                 self._on_turn(res)
                 return res
 
-            # Follow-up window active: accept direct command without repeating wake phrase
-            self._awaiting_followup_until = 0.0
+            # Conversational follow-up window active: accept direct command without repeating wake phrase
             res = self.va.process_audio_file(
                 wav_path,
                 push_to_talk=True,
                 require_wake_word_in_transcript=False,
             )
             if res.accepted:
+                # Extend conversational window while user keeps talking (stop if user says thanks/bye/stop)
+                low_cmd = res.command.lower()
+                if any(w in low_cmd for w in ("stop listening", "thank you", "thanks", "goodbye", "bye", "that's all")):
+                    self._awaiting_followup_until = 0.0
+                else:
+                    self._awaiting_followup_until = _time.monotonic() + self.conversation_window_seconds
                 self._on_turn(res)
+            else:
+                self._awaiting_followup_until = 0.0
             return res
         finally:
             _time.sleep(0.35)  # brief echo cooldown after speaking
@@ -861,10 +899,12 @@ class HandsFreeVoiceLoop:
         self._on_status("listening")
         self._log.info("Hands-free voice listener active. Say '%s' followed by a command.", self.va.config.wake_phrase)
 
-        pre_roll: collections.deque[Any] = collections.deque(maxlen=4)
+        pre_roll: collections.deque[Any] = collections.deque(maxlen=6)
+        noise_samples: collections.deque[float] = collections.deque(maxlen=25)
         recording: list[Any] = []
         in_speech = False
         silent_count = 0
+        dynamic_threshold = self.speech_rms_threshold
 
         try:
             with sd.InputStream(
@@ -890,13 +930,18 @@ class HandsFreeVoiceLoop:
 
                     if not in_speech:
                         pre_roll.append(chunk)
-                        if rms >= self.speech_rms_threshold:
+                        if rms < dynamic_threshold:
+                            noise_samples.append(rms)
+                            if len(noise_samples) >= 8:
+                                ambient = sorted(noise_samples)[len(noise_samples) // 2]
+                                dynamic_threshold = max(self.speech_rms_threshold, min(ambient * 2.4 + 40.0, 500.0))
+                        if rms >= dynamic_threshold:
                             in_speech = True
                             silent_count = 0
                             recording = list(pre_roll)
                     else:
                         recording.append(chunk)
-                        if rms < self.speech_rms_threshold * 0.7:
+                        if rms < dynamic_threshold * 0.72:
                             silent_count += 1
                         else:
                             silent_count = 0

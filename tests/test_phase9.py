@@ -220,3 +220,24 @@ def test_draft_reply_and_voice_note_need_no_touch_id_when_user_taps_send(tmp_pat
     assert "waiting for you to tap Send" in out2
     assert touch_id_called is False
     assert scripts[-1] != 'tell application "System Events" to key code 36'
+
+
+def test_screen_control_raises_clear_permission_error_when_accessibility_denied(tmp_path: Path) -> None:
+    cfg = _make_p9_config(tmp_path, auto_send=False)
+    cfg.raw["messaging"]["draft_any_contact"] = True
+
+    def denied_osa(script: str, timeout: float):
+        if "System Events" in script:
+            return subprocess.CompletedProcess(
+                ["osascript"],
+                1,
+                stdout="",
+                stderr="execution error: System Events got an error: Edith is not allowed assistive access. (-25211)",
+            )
+        return subprocess.CompletedProcess(["osascript"], 0, stdout="", stderr="")
+
+    driver = ScreenControlDriver(delay_min_ms=0, delay_max_ms=0, osascript_fn=denied_osa)
+    mgr = MessagingManager(cfg, driver=driver, speak_fn=lambda _: True)
+
+    with pytest.raises(PermissionError, match="Accessibility permission is not granted"):
+        mgr.draft_message(platform="whatsapp", contacts=["Therapist"], message="I am online now!")
