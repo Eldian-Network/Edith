@@ -18,6 +18,11 @@ import threading
 from typing import Any
 
 from mac_agent.config import EdithConfig
+from mac_agent.language import (
+    SUPPORTED_LANGUAGES,
+    get_conversation_language,
+    set_conversation_language,
+)
 from mac_agent.logging_setup import generate_daily_summary, get_agent_logger
 from mac_agent.system_controls import KillSwitch, LaunchAgentManager
 
@@ -138,6 +143,19 @@ class MenuBarController:
         target = "normal" if self.config.mode == "confirm" else "confirm"
         return self.set_mode(target)
 
+    def set_language(self, language: str) -> str:
+        canonical, _reply = set_conversation_language(self.config, language)
+        if self.agent is not None and hasattr(self.agent, "refresh_system_prompt"):
+            self.agent.refresh_system_prompt()
+        self._log.info("Conversation language switched via menu bar to '%s'.", canonical)
+        return canonical
+
+    def cycle_language(self) -> str:
+        cur = get_conversation_language(self.config)
+        idx = SUPPORTED_LANGUAGES.index(cur) if cur in SUPPORTED_LANGUAGES else 0
+        nxt = SUPPORTED_LANGUAGES[(idx + 1) % len(SUPPORTED_LANGUAGES)]
+        return self.set_language(nxt)
+
     def toggle_busy_mode(self) -> bool:
         phone_cfg = self.config.raw.setdefault("phone", {})
         new_val = not bool(phone_cfg.get("busy_mode", False))
@@ -223,6 +241,7 @@ def run_menubar_app(config: EdithConfig) -> None:
             self.perms_item = rumps.MenuItem("Request Mac Permissions...", callback=self.on_request_permissions)
             self.start_stop_item = rumps.MenuItem("Stop Edith", callback=self.on_start_stop)
             self.mute_item = rumps.MenuItem("Mute Microphone", callback=self.on_mute)
+            self.lang_item = rumps.MenuItem(self._language_label(), callback=self.on_cycle_language)
             self.mode_item = rumps.MenuItem(self._mode_label(), callback=self.on_toggle_mode)
             self.busy_item = rumps.MenuItem(self._busy_label(), callback=self.on_toggle_busy)
             self.login_item = rumps.MenuItem(self._login_label(), callback=self.on_toggle_login)
@@ -239,6 +258,7 @@ def run_menubar_app(config: EdithConfig) -> None:
                 None,
                 self.start_stop_item,
                 self.mute_item,
+                self.lang_item,
                 self.mode_item,
                 self.busy_item,
                 None,
@@ -286,6 +306,7 @@ def run_menubar_app(config: EdithConfig) -> None:
                         self.status_item.title = "Status: Stopped"
                 elif kind == "turn":
                     self.last_cmd_item.title = f"Last: {val[:70]}"
+                    self.lang_item.title = self._language_label()
 
         def on_ask_edith(self, _sender: Any) -> None:
             win = rumps.Window(
@@ -331,6 +352,17 @@ def run_menubar_app(config: EdithConfig) -> None:
                     "You can now enable Edith in System Settings → Privacy & Security."
                 ),
             )
+
+        def _language_label(self) -> str:
+            lang = get_conversation_language(config)
+            pretty = {"english": "English", "hindi": "Hindi (हिंदी)", "hinglish": "Hinglish (Auto)"}.get(lang, lang)
+            return f"Language: {pretty} (Click to Switch)"
+
+        def on_cycle_language(self, _sender: Any) -> None:
+            new_lang = controller.cycle_language()
+            self.lang_item.title = self._language_label()
+            pretty = {"english": "English", "hindi": "Hindi (हिंदी)", "hinglish": "Hinglish (Auto)"}.get(new_lang, new_lang)
+            rumps.notification("Edith", f"Language: {pretty}", "Edith will now listen and respond in this language.")
 
         def _mode_label(self) -> str:
             return f"Mode: {config.mode.title()} (Click to Switch)"

@@ -27,6 +27,13 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from mac_agent.config import EdithConfig
+from mac_agent.language import (
+    detect_language_switch_command,
+    get_conversation_language,
+    get_stt_language_code,
+    has_devanagari,
+    set_conversation_language,
+)
 from mac_agent.logging_setup import get_agent_logger, get_debug_logger
 
 
@@ -160,11 +167,23 @@ def speak_text(
     kokoro_speed: float = 0.96,
     pronunciations: dict[str, str] | None = None,
     data_dir: Path | None = None,
+    language: str = "english",
+    hindi_voice: str = "Lekha",
+    hindi_kokoro_voice: str = "hf_alpha",
 ) -> bool:
-    """Speak text aloud with refined pronunciation (local Kokoro neural TTS first, macOS `say` fallback)."""
+    """Speak text aloud with refined pronunciation (local Kokoro neural TTS first, macOS `say` fallback).
+
+    Automatically switches to Kokoro neural Hindi (`hf_alpha`, `lang='hi'`) or macOS `Lekha`
+    whenever the spoken text contains Devanagari Hindi script.
+    """
     cleaned = prepare_text_for_speech(text, pronunciations=pronunciations)
     if not cleaned:
         return False
+
+    use_hindi_tts = has_devanagari(cleaned)
+    active_kokoro_voice = hindi_kokoro_voice if use_hindi_tts else kokoro_voice
+    active_kokoro_lang = "hi" if use_hindi_tts else "en-us"
+    active_say_voice = hindi_voice if use_hindi_tts else voice
 
     # 1. Prefer local neural Kokoro TTS when available for human-like refined pronunciation
     if engine in ("auto", "kokoro"):
@@ -175,9 +194,9 @@ def speak_text(
 
                 samples, sr = kokoro.create(
                     cleaned,
-                    voice=kokoro_voice,
+                    voice=active_kokoro_voice,
                     speed=kokoro_speed,
-                    lang="en-us",
+                    lang=active_kokoro_lang,
                 )
                 sd.play(samples, sr)
                 sd.wait()
@@ -187,8 +206,8 @@ def speak_text(
 
     # 2. Fallback: refined macOS `say` with measured rate
     cmd = ["say"]
-    if voice:
-        cmd.extend(["-v", voice])
+    if active_say_voice:
+        cmd.extend(["-v", active_say_voice])
     if rate is not None:
         cmd.extend(["-r", str(rate)])
     cmd.append(cleaned)
@@ -209,10 +228,19 @@ class LocalSTT:
     def __init__(self, config: EdithConfig, *, model_instance: Any | None = None) -> None:
         self.config = config
         self._model = model_instance
+        self._injected_model = model_instance is not None
+        self._loaded_model_size: str | None = None
         self._voice_cfg = config.raw.get("voice", {})
 
     def _ensure_model(self) -> Any:
-        if self._model is not None:
+        voice_cfg = self.config.raw.get("voice", {})
+        model_size = str(voice_cfg.get("stt_model", "base"))
+        # If Hindi or Hinglish/Auto is active, ensure we don't use an English-only (.en) Whisper model
+        conv_lang = get_conversation_language(self.config)
+        if conv_lang in ("hindi", "hinglish") and model_size.endswith(".en"):
+            model_size = model_size[:-3] or "small"
+
+        if self._model is not None and (self._injected_model or self._loaded_model_size == model_size):
             return self._model
         try:
             from faster_whisper import WhisperModel  # type: ignore
@@ -220,10 +248,10 @@ class LocalSTT:
             raise RuntimeError(
                 "faster-whisper is not installed. Run `pip install faster-whisper`."
             ) from exc
-        model_size = self._voice_cfg.get("stt_model", "base")
-        device = self._voice_cfg.get("stt_device", "cpu")
-        compute_type = self._voice_cfg.get("stt_compute_type", "int8")
+        device = voice_cfg.get("stt_device", "cpu")
+        compute_type = voice_cfg.get("stt_compute_type", "int8")
         self._model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        self._loaded_model_size = model_size
         return self._model
 
     @staticmethod
@@ -279,6 +307,12 @@ class LocalSTT:
         terms.extend(self.config.raw.get("messaging", {}).get("allowed_contacts", {}).keys())
         terms.extend(self.config.raw.get("phone", {}).get("allowed_shortcuts", []))
         deduped = list(dict.fromkeys(str(t) for t in terms if t))
+        conv_lang = get_conversation_language(self.config)
+        if conv_lang in ("hindi", "hinglish"):
+            return (
+                "हे एडिथ, एडिथ, हिंदी में बात करो, English में बात करो, Hinglish. "
+                "Commands for " + ", ".join(deduped[:25]) + "."
+            )
         return "Commands for " + ", ".join(deduped[:30]) + "."
 
     def transcribe_file(self, audio_path: str | Path, *, use_vad: bool = False) -> str:
@@ -286,8 +320,9 @@ class LocalSTT:
         timeout = self.config.timeout("stt")
         model = self._ensure_model()
         audio_input = self._load_wav_float32(audio_path)
-        beam_size = int(self._voice_cfg.get("stt_beam_size", 5))
-        language = self._voice_cfg.get("stt_language", "en")
+        voice_cfg = self.config.raw.get("voice", {})
+        beam_size = int(voice_cfg.get("stt_beam_size", 5))
+        language = get_stt_language_code(self.config)
         initial_prompt = self._build_initial_prompt()
 
         def _do_transcribe() -> str:
@@ -370,19 +405,22 @@ class WakeWordDetector:
             r"(?:hey|hi|okay|ok)\s+adith",
             r"(?:hey|hi|okay|ok)\s+idith",
             r"(?:hey|hi|okay|ok)\s+eat\s+it",
+            r"(?:हे|हाय|ओके|सुनो|अरे)\s+(?:एडिथ|ईडिथ|एडिट|आदिथ)",
+            r"एडिथ",
+            r"ईडिथ",
             r"edit(?:h)?",
             r"adith",
         ]
         # Allow optional brief filler or punctuation before the wake phrase
-        regex = re.compile(rf"^(?:(?:uh|um|so|and)[\s,]+)?(?:{'|'.join(patterns)})[\s,.:!?-]+(.+)$", re.IGNORECASE)
+        regex = re.compile(rf"^(?:(?:uh|um|so|and|अरे|सुनो)[\s,]+)?(?:{'|'.join(patterns)})[\s,.:!?।-]+(.+)$", re.IGNORECASE)
         match = regex.match(text)
         if match:
             return match.group(1).strip()
         return None
 
     def is_wake_word_only(self, transcript: str) -> bool:
-        """Return True if the user only said the wake phrase ('Hey Edith' / 'Edith') with no command yet."""
-        text = re.sub(r"[^a-zA-Z\s]", "", transcript).strip().lower()
+        """Return True if the user only said the wake phrase ('Hey Edith' / 'हे एडिथ') with no command yet."""
+        text = re.sub(r"[^a-zA-Z\u0900-\u097F\s]", "", transcript).strip().lower()
         return text in {
             self.wake_phrase.lower(),
             self.config.agent_name.lower(),
@@ -396,6 +434,12 @@ class WakeWordDetector:
             "hey idith",
             "adith",
             "edit",
+            "हे एडिथ",
+            "हाय एडिथ",
+            "ओके एडिथ",
+            "सुनो एडिथ",
+            "एडिथ",
+            "ईडिथ",
         }
 
 
@@ -525,24 +569,26 @@ class VoiceAssistant:
         self.wake_detector = wake_detector or WakeWordDetector(config)
         self.speaker_verifier = speaker_verifier or SpeakerVerifier(config)
         self._voice_cfg = config.raw.get("voice", {})
-        tts_voice = self._voice_cfg.get("tts_voice", "Samantha")
-        tts_rate = int(self._voice_cfg.get("tts_rate", 178))
-        tts_engine = str(self._voice_cfg.get("tts_engine", "auto"))
-        kokoro_voice = str(self._voice_cfg.get("kokoro_voice", "af_heart"))
-        kokoro_speed = float(self._voice_cfg.get("kokoro_speed", 0.96))
-        pronunciations = self._voice_cfg.get("pronunciations")
-        self._speak = speak_fn or (
-            lambda txt: speak_text(
-                txt,
-                voice=tts_voice,
-                rate=tts_rate,
-                engine=tts_engine,
-                kokoro_voice=kokoro_voice,
-                kokoro_speed=kokoro_speed,
-                pronunciations=pronunciations,
-                data_dir=config.data_dir,
-            )
-        )
+        if speak_fn is not None:
+            self._speak = speak_fn
+        else:
+            def _dynamic_speak(txt: str) -> bool:
+                vcfg = self.config.raw.get("voice", {})
+                return speak_text(
+                    txt,
+                    voice=str(vcfg.get("tts_voice", "Samantha")),
+                    rate=int(vcfg.get("tts_rate", 178)),
+                    engine=str(vcfg.get("tts_engine", "auto")),
+                    kokoro_voice=str(vcfg.get("kokoro_voice", "af_heart")),
+                    kokoro_speed=float(vcfg.get("kokoro_speed", 0.96)),
+                    pronunciations=vcfg.get("pronunciations"),
+                    data_dir=self.config.data_dir,
+                    language=get_conversation_language(self.config),
+                    hindi_voice=str(vcfg.get("hindi_tts_voice", "Lekha")),
+                    hindi_kokoro_voice=str(vcfg.get("hindi_kokoro_voice", "hf_alpha")),
+                )
+
+            self._speak = _dynamic_speak
         self.muted = False
         self._stop_event = threading.Event()
         self._log = get_agent_logger()
@@ -726,12 +772,16 @@ _WHISPER_HALLUCINATIONS = {
 }
 
 _QUIET_COMMAND_RE = re.compile(
-    r"\b(shut\s+up|be\s+quiet|keep\s+quiet|stop\s+listening|go\s+to\s+sleep|mute\s+yourself|quiet\s+down|never\s+mind)\b",
+    r"(?:\b(?:shut\s+up|be\s+quiet|keep\s+quiet|stop\s+listening|go\s+to\s+sleep|mute\s+yourself|quiet\s+down|never\s+mind|chup\s+raho|chup\s+ho\s+jao)\b"
+    r"|चुप\s+रहो|चुप\s+हो\s+जाओ|शांत\s+रहो|सुनना\s+बंद\s+करो)",
     re.IGNORECASE,
 )
 
 
 def _is_whisper_hallucination(text: str) -> bool:
+    if has_devanagari(text):
+        dev = re.sub(r"[^\u0900-\u097F]", "", text)
+        return len(dev) <= 1
     norm = re.sub(r"[^a-z\s.]", "", text.strip().lower()).strip(" .")
     return norm in _WHISPER_HALLUCINATIONS or len(norm) <= 1
 
@@ -844,13 +894,18 @@ class HandsFreeVoiceLoop:
                     self._play_chime()
                     self._awaiting_followup_until = _time.monotonic() + self.conversation_window_seconds
                     self._on_status("speaking")
-                    self.va._speak("Yes? I am listening.")
+                    wake_ack = (
+                        "जी, मैं सुन रही हूँ।"
+                        if get_conversation_language(self.va.config) == "hindi"
+                        else "Yes? I am listening."
+                    )
+                    self.va._speak(wake_ack)
                     return VoiceTurnResult(
                         accepted=True,
                         speaker_score=1.0,
                         transcript=transcript,
                         command="",
-                        reply="Yes? I am listening.",
+                        reply=wake_ack,
                         spoken=True,
                     )
                 cmd = self.va.wake_detector.extract_command_from_transcript(transcript)
@@ -869,12 +924,34 @@ class HandsFreeVoiceLoop:
                 if not matched:
                     return None
 
-            reply = self.va.agent.handle_message(cmd)
+            # Instant language switch for standalone switch commands (compound requests go to Agent)
+            target_lang = detect_language_switch_command(cmd)
+            if target_lang is not None and len(cmd.split()) <= 7 and " and " not in cmd.lower() and " और " not in cmd:
+                _canonical, reply = set_conversation_language(self.va.config, target_lang)
+                if hasattr(self.va.agent, "refresh_system_prompt"):
+                    self.va.agent.refresh_system_prompt()
+            else:
+                reply = self.va.agent.handle_message(cmd)
+
             self._on_status("speaking")
             spoken = self.va._speak(reply)
 
             low_cmd = cmd.lower()
-            if any(w in low_cmd for w in ("thank you", "thanks", "that's all", "nothing else")):
+            if any(
+                w in low_cmd
+                for w in (
+                    "thank you",
+                    "thanks",
+                    "that's all",
+                    "nothing else",
+                    "shukriya",
+                    "dhanyawad",
+                    "bas itna hi",
+                    "धन्यवाद",
+                    "शुक्रिया",
+                    "बस इतना ही",
+                )
+            ):
                 self._awaiting_followup_until = 0.0
             else:
                 self._awaiting_followup_until = _time.monotonic() + self.conversation_window_seconds

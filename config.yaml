@@ -51,8 +51,9 @@ server:
 
 # Phase 5 & 10: Local Voice pipeline
 voice:
-  stt_model: base
-  stt_language: en
+  language: english         # english, hindi (हिंदी), or hinglish (bilingual auto) — switchable live via voice/chat/menu
+  stt_model: small          # multilingual Whisper model (supports English + Hindi + Hinglish)
+  stt_language: en          # auto-updated when switching language ('en', 'hi', or 'auto')
   stt_beam_size: 5
   stt_device: cpu
   stt_compute_type: int8
@@ -62,9 +63,11 @@ voice:
   speaker_threshold: 0.72
   voiceprint_path: voiceprint.npy
   tts_engine: auto          # auto (kokoro neural TTS if downloaded, else refined macOS say)
-  tts_voice: Samantha       # macOS say voice (e.g. Samantha, Karen, Daniel, Tara, or Enhanced/Premium voices)
+  tts_voice: Samantha       # macOS say voice for English
+  hindi_tts_voice: Lekha    # macOS say fallback voice for Hindi (hi_IN)
   tts_rate: 178             # words per minute for macOS say (clear, unhurried pacing)
-  kokoro_voice: af_heart    # Kokoro neural voice (af_heart, af_bella, bf_emma, bm_george)
+  kokoro_voice: af_heart    # Kokoro neural English voice (af_heart, af_bella, bf_emma, bm_george)
+  hindi_kokoro_voice: hf_alpha  # Kokoro neural Hindi voice (hf_alpha, hf_beta, hm_omega, hm_psi)
   kokoro_speed: 0.96        # slightly measured natural pacing
   pronunciations:
     macOS: "Mac O S"

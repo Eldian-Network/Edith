@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from mac_agent.config import EdithConfig
+from mac_agent.language import has_devanagari
 from mac_agent.logging_setup import get_agent_logger
 from mac_agent.tools import ToolRegistry, ToolSpec
 from mac_agent.voice import get_kokoro_instance, prepare_text_for_speech
@@ -117,15 +118,21 @@ class VoiceNoteGenerator:
                 return out_path
 
         # 2. Try Kokoro neural ONNX TTS for studio-quality pronunciation
+        use_hindi = has_devanagari(cleaned)
         if self.engine in ("auto", "kokoro"):
             kokoro = get_kokoro_instance(self.config.data_dir)
             if kokoro is not None:
                 try:
                     import soundfile as sf  # type: ignore
 
-                    kvoice = str(voice_cfg.get("kokoro_voice", "af_heart"))
+                    kvoice = str(
+                        voice_cfg.get("hindi_kokoro_voice", "hf_alpha")
+                        if use_hindi
+                        else voice_cfg.get("kokoro_voice", "af_heart")
+                    )
+                    klang = "hi" if use_hindi else "en-us"
                     kspeed = float(voice_cfg.get("kokoro_speed", 0.96))
-                    samples, sr = kokoro.create(cleaned, voice=kvoice, speed=kspeed, lang="en-us")
+                    samples, sr = kokoro.create(cleaned, voice=kvoice, speed=kspeed, lang=klang)
                     sf.write(str(out_path), samples, sr)
                     self._log.info("Generated Edith voice note via Kokoro (%s): %s", kvoice, out_path)
                     return out_path
@@ -134,10 +141,11 @@ class VoiceNoteGenerator:
 
         # 3. Guaranteed built-in macOS local synthesis via `say` -> WAV
         tts_rate = str(int(voice_cfg.get("tts_rate", 178)))
+        say_voice = str(voice_cfg.get("hindi_tts_voice", "Lekha")) if use_hindi else self.tts_voice
         cmd = [
             "say",
             "-v",
-            self.tts_voice,
+            say_voice,
             "-r",
             tts_rate,
             "-o",

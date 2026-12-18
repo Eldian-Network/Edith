@@ -50,6 +50,7 @@ a = Analysis(
         "mac_agent.phone",
         "mac_agent.messaging",
         "mac_agent.voice",
+        "mac_agent.language",
         "mac_agent.voice_notes",
         "mac_agent.workspace_tools",
         "mac_agent.memory_notes",

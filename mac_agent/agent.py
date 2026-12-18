@@ -19,6 +19,10 @@ from typing import Any, Callable
 
 from mac_agent.brain import Brain, BrainError
 from mac_agent.config import EdithConfig
+from mac_agent.language import (
+    build_language_prompt_instruction,
+    set_conversation_language,
+)
 from mac_agent.logging_setup import get_agent_logger, get_debug_logger, log_audit_event
 from mac_agent.tools import (
     ToolRegistry,
@@ -95,12 +99,14 @@ def _build_tool_system_prompt(config: EdithConfig, registry: ToolRegistry) -> st
     apps = discover_installed_apps(limit=50)
     apps_line = f"Installed Mac apps: {', '.join(apps)}\n\n" if apps else ""
     notes_block = _load_saved_notes_block(config)
+    lang_block = build_language_prompt_instruction(config)
     return (
         f"You are {config.agent_name}, a careful local assistant on the user's MacBook.\n"
         "You can ONLY act through the tools below. Never guess a command; when unsure, ask the user.\n"
         "Never attempt to switch safety mode or bypass Touch ID.\n"
         "When asked to open or close an app, ALWAYS use the exact app the user named (matching Installed Mac apps, e.g. 'nice gram' -> 'Nicegram') — NEVER substitute a different app like WhatsApp.\n"
         "When the user asks you to save or remember something as a note, call save_note so you remember it permanently in future sessions.\n\n"
+        f"{lang_block}\n"
         "Respond with a SINGLE JSON object in one of two exact formats:\n"
         '1) Tool call: {"action": "tool_call", "tool": "<name>", "arguments": {<params>}}\n'
         '2) Final answer: {"action": "final_answer", "answer": "<reply>"}\n\n'
@@ -445,6 +451,31 @@ def build_default_agent(
         except ImportError:
             continue
 
+    # Register built-in conversation language switcher (safe, works across English / Hindi / Hinglish)
+    def _tool_switch_language(language: str) -> str:
+        _canonical, confirmation = set_conversation_language(config, language)
+        return confirmation
+
+    registry.register(
+        ToolSpec(
+            name="switch_language",
+            description=(
+                "Switch Edith's conversation, listening, and speaking language between "
+                "'english', 'hindi' (हिंदी), and 'hinglish' (bilingual auto)."
+            ),
+            risk_level="safe",
+            parameters={
+                "language": {
+                    "type": "string",
+                    "enum": ["english", "hindi", "hinglish"],
+                    "description": "Target conversation language: 'english', 'hindi', or 'hinglish'.",
+                }
+            },
+            required=("language",),
+            func=_tool_switch_language,
+        )
+    )
+
     agent = Agent(
         config=config,
         brain=brain,
@@ -452,12 +483,12 @@ def build_default_agent(
         safety_gate=safety_gate,
         confirm_callback=confirm_callback,
     )
-    # Refresh system prompt immediately after save_note / delete_note executes
+    # Refresh system prompt immediately after save_note / delete_note / switch_language executes
     orig_exec = registry.execute_safely
 
     def _exec_with_note_refresh(spec: ToolSpec, arguments: dict[str, Any], *, dry_run: bool = False) -> str:
         out = orig_exec(spec, arguments, dry_run=dry_run)
-        if not dry_run and spec.name in ("save_note", "delete_note"):
+        if not dry_run and spec.name in ("save_note", "delete_note", "switch_language"):
             agent.refresh_system_prompt()
         return out
 
