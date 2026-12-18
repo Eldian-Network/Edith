@@ -93,13 +93,39 @@ class LocalSTT:
         self._model = WhisperModel(model_size, device=device, compute_type=compute_type)
         return self._model
 
+    @staticmethod
+    def _load_wav_float32(audio_path: str | Path) -> Any:
+        """Read a mono 16-bit PCM WAV into a float32 numpy array (bypasses PyAV/FFmpeg)."""
+        try:
+            import numpy as np  # type: ignore
+
+            with wave.open(str(audio_path), "rb") as wf:
+                channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                rate = wf.getframerate()
+                if sampwidth != 2:
+                    return str(audio_path)
+                raw = wf.readframes(wf.getnframes())
+            pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if channels > 1:
+                pcm = pcm.reshape(-1, channels).mean(axis=1)
+            if rate != 16000 and len(pcm) > 0:
+                target_len = max(1, int(round(len(pcm) * 16000 / rate)))
+                x_old = np.linspace(0.0, 1.0, len(pcm), endpoint=False)
+                x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
+                pcm = np.interp(x_new, x_old, pcm).astype(np.float32)
+            return pcm
+        except Exception:
+            return str(audio_path)
+
     def transcribe_file(self, audio_path: str | Path) -> str:
         """Transcribe a local audio file within config.timeout('stt')."""
         timeout = self.config.timeout("stt")
         model = self._ensure_model()
+        audio_input = self._load_wav_float32(audio_path)
 
         def _do_transcribe() -> str:
-            segments, _info = model.transcribe(str(audio_path), beam_size=1)
+            segments, _info = model.transcribe(audio_input, beam_size=1)
             return " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
