@@ -13,12 +13,61 @@ Provides menu bar controls for:
 
 from __future__ import annotations
 
+import subprocess
 import threading
 from typing import Any
 
 from mac_agent.config import EdithConfig
 from mac_agent.logging_setup import generate_daily_summary, get_agent_logger
 from mac_agent.system_controls import KillSwitch, LaunchAgentManager
+
+
+def trigger_macos_permission_prompts() -> str:
+    """Actively trigger macOS TCC prompts so Edith appears in Microphone, Automation, and Screen Recording."""
+    notes: list[str] = []
+
+    # 1. Trigger Microphone prompt via AVFoundation
+    try:
+        import AVFoundation  # type: ignore
+
+        done = threading.Event()
+        granted_box = {"ok": False}
+
+        def _mic_cb(granted: bool) -> None:
+            granted_box["ok"] = bool(granted)
+            done.set()
+
+        AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_(
+            AVFoundation.AVMediaTypeAudio, _mic_cb
+        )
+        done.wait(timeout=10)
+        notes.append(f"Microphone: {'Granted' if granted_box['ok'] else 'Prompted (check System Settings)'}")
+    except Exception as exc:
+        notes.append(f"Microphone: {exc}")
+
+    # 2. Trigger Automation prompt by sending a harmless read-only AppleEvent to System Events
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", 'tell application "System Events" to get name of first process'],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        notes.append("Automation (System Events): OK" if proc.returncode == 0 else "Automation: Prompted / Denied")
+    except Exception as exc:
+        notes.append(f"Automation: {exc}")
+
+    # 3. Trigger Screen Recording prompt via CGRequestScreenCaptureAccess
+    try:
+        import Quartz  # type: ignore
+
+        if hasattr(Quartz, "CGRequestScreenCaptureAccess"):
+            ok = bool(Quartz.CGRequestScreenCaptureAccess())
+            notes.append(f"Screen Recording: {'Granted' if ok else 'Prompted (check System Settings)'}")
+    except Exception:
+        pass
+
+    return "\n".join(notes)
 
 
 class MenuBarController:
@@ -123,9 +172,18 @@ def run_menubar_app(config: EdithConfig) -> None:
         raise RuntimeError("rumps is not installed. Run `pip install rumps`.") from exc
 
     from mac_agent.agent import build_default_agent
-    from mac_agent.voice import VoiceAssistant
+    from mac_agent.voice import VoiceAssistant, record_microphone_wav
 
-    agent = build_default_agent(config)
+    def _gui_confirm(prompt_text: str) -> bool:
+        resp = rumps.alert(
+            title="Edith — Confirm Action",
+            message=prompt_text,
+            ok="Allow",
+            cancel="Deny",
+        )
+        return resp == 1
+
+    agent = build_default_agent(config, confirm_callback=_gui_confirm)
     va = VoiceAssistant(config, agent)
     controller = MenuBarController(config, agent=agent, voice_assistant=va)
     controller.kill_switch.start_global_hotkey()
@@ -133,8 +191,12 @@ def run_menubar_app(config: EdithConfig) -> None:
     class EdithMenuBarApp(rumps.App):
         def __init__(self) -> None:
             super().__init__("Edith", quit_button="Quit Edith")
-            self.status_item = rumps.MenuItem("Status: Stopped")
-            self.start_stop_item = rumps.MenuItem("Start Edith", callback=self.on_start_stop)
+            self.status_item = rumps.MenuItem("Status: Running")
+            controller.start_agent()
+            self.ask_item = rumps.MenuItem("Ask Edith (Type Command)...", callback=self.on_ask_edith)
+            self.talk_item = rumps.MenuItem("Talk to Edith (5s Voice)", callback=self.on_talk_edith)
+            self.perms_item = rumps.MenuItem("Request Mac Permissions...", callback=self.on_request_permissions)
+            self.start_stop_item = rumps.MenuItem("Stop Edith", callback=self.on_start_stop)
             self.mute_item = rumps.MenuItem("Mute Microphone", callback=self.on_mute)
             self.mode_item = rumps.MenuItem(self._mode_label(), callback=self.on_toggle_mode)
             self.busy_item = rumps.MenuItem(self._busy_label(), callback=self.on_toggle_busy)
@@ -144,6 +206,10 @@ def run_menubar_app(config: EdithConfig) -> None:
 
             self.menu = [
                 self.status_item,
+                None,
+                self.ask_item,
+                self.talk_item,
+                self.perms_item,
                 None,
                 self.start_stop_item,
                 self.mute_item,
@@ -158,6 +224,51 @@ def run_menubar_app(config: EdithConfig) -> None:
             # Periodic daily summary timer (every 6 hours)
             self._summary_timer = rumps.Timer(self._on_timer_summary, 6 * 3600)
             self._summary_timer.start()
+
+        def on_ask_edith(self, _sender: Any) -> None:
+            win = rumps.Window(
+                message="Type a command or question for Edith:",
+                title="Ask Edith",
+                default_text="",
+                ok="Send",
+                cancel="Cancel",
+                dimensions=(360, 80),
+            )
+            res = win.run()
+            if not res.clicked or not res.text.strip():
+                return
+            reply = agent.handle_message(res.text.strip())
+            rumps.alert(title="Edith", message=reply[:1200])
+
+        def on_talk_edith(self, _sender: Any) -> None:
+            if controller.mic_muted:
+                rumps.alert(title="Edith", message="Microphone is muted. Unmute it first.")
+                return
+            rumps.notification("Edith", "Listening...", "Speak your command now (5 seconds).")
+            wav_path = None
+            try:
+                wav_path = record_microphone_wav(duration_seconds=5.0)
+                turn = va.process_audio_file(wav_path, push_to_talk=True)
+                rumps.alert(
+                    title="Edith Voice",
+                    message=f"Heard: {turn.transcript or '(nothing heard)'}\n\nEdith: {turn.reply}",
+                )
+            except Exception as exc:
+                rumps.alert(title="Edith Voice Error", message=str(exc))
+            finally:
+                if wav_path is not None:
+                    wav_path.unlink(missing_ok=True)
+
+        def on_request_permissions(self, _sender: Any) -> None:
+            summary = trigger_macos_permission_prompts()
+            rumps.alert(
+                title="Edith Permissions Check",
+                message=(
+                    f"{summary}\n\n"
+                    "macOS only lists an app under Microphone and Automation after it requests them. "
+                    "You can now enable Edith in System Settings → Privacy & Security."
+                ),
+            )
 
         def _mode_label(self) -> str:
             return f"Mode: {config.mode.title()} (Click to Switch)"

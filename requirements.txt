@@ -8,6 +8,7 @@ pyobjc-framework-LocalAuthentication>=10.3; sys_platform == "darwin"
 pyobjc-framework-Cocoa>=10.3; sys_platform == "darwin"
 pyobjc-framework-Quartz>=10.3; sys_platform == "darwin"
 pyobjc-framework-ApplicationServices>=10.3; sys_platform == "darwin"
+pyobjc-framework-AVFoundation>=10.3; sys_platform == "darwin"
 
 # Phase 6: Menu bar app & global hotkey
 rumps>=0.4.0; sys_platform == "darwin"

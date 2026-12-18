@@ -25,6 +25,7 @@ a = Analysis(
         "Cocoa",
         "Quartz",
         "ApplicationServices",
+        "AVFoundation",
         "rumps",
         "pynput",
         "yaml",
